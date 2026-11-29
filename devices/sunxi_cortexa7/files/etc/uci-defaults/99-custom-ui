@@ -1,0 +1,5 @@
+#!/bin/sh
+uci set luci.main.mediaurlbase='/luci-static/vantage'
+uci commit luci
+sed -i 's#URL=/cgi-bin/luci#URL=/cgi-bin/luci/admin/status/dashboard#' /www/index.html
+exit 0
