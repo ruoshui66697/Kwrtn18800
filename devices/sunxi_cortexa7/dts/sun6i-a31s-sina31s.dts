@@ -1,0 +1,691 @@
+/*
+ * sun6i-a31s-mars-a31s.dts
+ *
+ * 目标设备：MARS A31s 电视盒子（inphic-i9 公版方案）
+ *           Allwinner A31s (sun6i-a31s, quad Cortex-A7) + 1GB DDR3
+ *           + 16GB NAND (4x H27UBG8T2B, 双通道/4 片选)
+ * 移植目标：OpenWrt / Lean LEDE，主线内核 6.x
+ *
+ * ============================================================
+ *  【本文件所有参数的来源分级 —— 改之前先看这里】
+ * ============================================================
+ *  [A] 实锤：安卓 TTL 串口日志 + adb shell + sys_config.fex + /proc/partitions
+ *            + U-Boot mii/mdio 回显 + 官方 v6.12.119 源码逐字 互证
+ *  [B] 公版推断：内核自带 sina31s-sdk.dts（同 SoC 官方开发板，见 ★改动8）
+ *  [C] 未实测：照 A31 参考设计猜的，可能需要改 —— 全文搜 ⚠️ 定位
+ *
+ *  已知结论清单（[A] 级，不要改）：
+ *    SoC       : sun6i-a31s，不是 sun6i-a31（A31 与 A31s 引脚/时钟有差异）
+ *    DRAM      : 1GB DDR3 16bit 400MHz, dcdc5=1500mV, dram_zq=0xBB (fex [dram_para])
+ *                ★改动6 依据: boot0 "dram size=1024" + U-Boot "DRAM: 1 GiB"
+ *                            + /proc/iomem "40000000-430fffff / 4cb00000-7fffffff"
+ *                              末址 0x7fffffff → 精确 1 GiB，三处互证
+ *    PMIC      : AXP221 @ I2C 0x34 on TWI1 (PH16/17)，fex [pmu_para] 实锤
+ *                DLDO1→网口PHY  DLDO4→axp_0  ALDO1→WiFi  DCDC5→DDR3
+ *                U-Boot 日志逐字复述: dcdc1 3000 / dcdc2 1200 / dcdc3 1260
+ *                                    dcdc4 1240 / dcdc5 1500 / aldo2 1800 / aldo3 3000
+ *                ★改动14：本文件【不】声明 AXP221 节点，内核不建模任何 PMIC 轨；
+ *                          这与「PMIC 硬件存在」不矛盾，U-Boot 按 script.bin 配好后原样保持。
+ *    NAND      : H27UBG8T2B x8 MLC，页 8192+640 / 块 2MiB / ECC 20bit@1024B
+ *                NAND ID = 4b248889（日志实测），chip_cnt=4
+ *                nand_p0=0x28010020  nand_p1=0x00eeeeee（fex [nand0_para]）
+ *    PHY       : ★改动15 校正 —— 板上真 PHY 是 IC+ IP101A / IP101G（10/100 MII），
+ *                硬件 ID 0x02430C54。U-Boot "mii read 1 2 / 1 3" = 0243 / 0C54，
+ *                "mii info 1" = OUI 0x90C3 Model 0x05 Rev 0x04 100baseT FDX，
+ *                "mii read 1 0-5" range 六值全一致，官方 v6.12.119 icplus.c:67
+ *                逐字 "#define IP101A_PHY_ID 0x02430c54" 双源互证。
+ *                原「RTL8201F 系列」标注【收回】：那只是对 MDIO 地址 1 + MII 的误标，
+ *                地址 0x01、MII 模式（fex gmac_interface=1）仍有效。
+ *                U-Boot 交接态 BMCR 3100 / BMSR 786D = 已上电、Power Down=0、
+ *                Reset 已自清、Link Up、AN Complete、100M 全双工；reg16 = 0000。
+ *    WiFi      : RTL8188ETV，USB 0bda:0179，走 USB 自动枚举，DTS 零节点
+ *                fex wifi_mod_sel=6 / wifi_usbc_id=1 / wifi_power=axp22_aldo1
+ *    串口      : UART0 = PH20(TX)/PH21(RX)，115200n8
+ *                ★ fex [uart_para] 实锤 + /proc/iomem "01c28000/01c28800 sw_serial"
+ *                  上游 sun6i-a31.dtsi 的 uart0_ph_pins 也是这两脚
+ *                  原写 PH0/PH1 是错的（见 ★改动1）
+ *    IR        : PL04, 电源键码 0x1A, addr 0xFB04（fex [ir_para]）
+ *                ★改动8/11: 引脚组 s_ir_rx_pin 由上游 sun6i-a31.dtsi
+ *                  的 r_pio 提供（PL4 / function = "s_ir"），本文件不自造
+ *    按键      : PH13 = sprite_gpio0 卡刷键（fex [card_boot]/[boot_init_gpio]）
+ *                ★ 注意：官方 sina31s-sdk.dts 把 PH13 当状态 LED，
+ *                  本机 PH13 是卡刷键、PH09 才是蓝灯 —— 【不要照抄官方 LED】
+ *    mmc0      : ★改动7 —— 卡槽【硬件存在但无卡】（日志 "cmd 8 timeout" =
+ *                无卡响应；fex [mmc0_para] sdc_used=1 + PA4 CD 脚说明硬件在）。
+ *                官方 sina31s-sdk.dts 同写 cd-gpios = <&pio 0 4 GPIO_ACTIVE_LOW>
+ *                （PA4），与本 .fex 完全一致。本文件仍【不声明】（FEL 阶段不需要）。
+ *    HDMI      : GM7121 外接编码器，主线无驱动，本文件【不声明】disp/tv/hdmi
+ *                （官方 sina31s 是 SoC 内置 HDMI，与本机不同，不可照抄 &hdmi）
+ *    启动方式  : FEL 推内存 + initramfs，内核自带 rootfs，【不碰 NAND】
+ *
+ *  分区表（fex [partition] 与 /proc/partitions 双重验证，11/11 全对，单位 MB）：
+ *    nanda=bootloader 16  nandb=env 16   nandc=boot 16   nandd=system 768
+ *    nande=misc 16        nandf=recovery 32  nandg=private 16(keydata=1)
+ *    nandh=databk 128     nandi=data 2560
+ *    nandj=cache 32       ★改动6: 原写 512 —— fex 写 1048576 扇区(512M)，
+ *                         但 U-Boot fastboot 实读 0x2000000 = 32MB，以实读为准
+ *    nandk=UDISK 剩余(约 9714)
+ *    ★ 没有任何单个分区是 16G，旧版把 system 写 400M/1568M/16G 全是错的
+ *
+ *  MAC 地址：
+ *    wlan0 08:D8:33:0B:C4:03  ← IEEE 注册，真烧录，必保
+ *    eth0  1E:47:EC:5F:E9:D9  ← 由 A31s SID efuse 算出，变则在
+ *                                /etc/config/network 里 option macaddr 写死
+ *    ★改动5: FEL 启动不跑原厂 U-Boot 的 SID 烧录逻辑，eth0 MAC 可能每次变，
+ *            第一阶段就在 OpenWrt 侧写死，【不要】写进 DTS（会与 SID 冲突）。
+ *            回退轮 ip -d link 实测 02:51:08:04:9a:70，与上面值不同，属已知漂移。
+ *
+ *  ★改动8（第二轮修正，依据官方 sun6i-a31s-sina31s-sdk.dts）：
+ *    1) &gmac pinctrl-0: gmac_pins_mii（猜的）-> gmac_mii_pins（官方实名）
+ *    2) &gmac phy-supply 曾改 &reg_dldo1（AXP221 DLDO1，官方名
+ *       "vcc-gmac-phy" 3300mV，与 fex gmac_power=axp22_dldo1 吻合）
+ *       —— ★改动13 又改过去，★改动14 已回退，原因见下
+ *    3) IR: 删掉自造 ir_pl4_pin，改用官方节点 &ir + s_ir_rx_pin
+ *       （★改动11 核实：该标签由上游 sun6i-a31.dtsi 的 r_pio 原生提供）
+ *
+ *  ★改动9（编译阻断级修复，第三轮）：
+ *    删掉 #include "sun6i-a31s-sina31s-core.dtsi"
+ *    —— 该文件第 43 行自带 /dts-v1/; 与本文件版本声明冲突，
+ *       dtc 报 "core dtsi:43.1-9 syntax error" 直接 FATAL 中断 make dtbs。
+ *    配套假设已被 ★改动11 推翻：gmac_mii_pins / s_ir_rx_pin 本来就由
+ *    上游 sun6i-a31.dtsi 提供，自造附录反而造成 duplicate_label，
+ *    现已整块删除，引用直接落到上游节点。
+ *
+ *  ★改动10（编译阻断级修复，第四轮）—— 收干净 ★改动9 的尾巴 + 原稿语法错：
+ *    1) 第 255 行 label "led-status:" -> "led_status:"
+ *       DTS label 不允许连字符，dtc 在主 dts:255.19-20 报 syntax error。
+ *       这是原稿自带的错，之前被 dtsi:43 挡住没报出来（dtc 遇错即停）。
+ *    2) 删掉悬挂的 &reg_dldo1 节点（其标签原本来自被删的 core dtsi），
+ *       phy-supply 指回已声明的 reg_vcc3v3。
+ *    3) 删掉附录里重复的第二份 &mdio / phy1（duplicate label + node），
+ *       全文只保留 GMAC 章节一份。
+ *    以上均为纯语法/引用层修复，【没动任何硬件值】：
+ *       PH09 / PHY 地址 1 / MII / 1 GiB / 七路电压 全部保持实测值。
+ *
+ *  ★改动11（第五轮，依据用户提供的上游 sun6i-a31.dtsi 全文）：
+ *    红点：sun6i-a31.dtsi:1397.29-1400.6 ERROR (duplicate_label)
+ *          Duplicate label 's_ir_rx_pin' on
+ *            /soc/pinctrl@1f02c00/s-ir-rx-pin  （上游 r_pio）
+ *            /soc/pinctrl@1c20800/ir-rx-pin    （本文件自造附录）
+ *    定性：dtc 已从 parse 进入 checks，是命名冲突，与引脚/电压/寄存器值无关。
+ *    改动（同一根因：自造重复 pinctrl 组）：
+ *      1) 删掉文件末尾附录整块 &pio，其中 gmac_mii_pins / s_ir_rx_pin
+ *         与上游 label 重名（后者是当前红点，前者是排队等报的下一颗雷）。
+ *         自造 IR 组还挂错控制器（PL4 属 r_pio 却塞进 pio）、
+ *         function 写成 "ir"（上游为 "s_ir"）、MII 引脚列表也不对。
+ *      2) 删掉自造 uart0_ph20_pins，&uart0 的 pinctrl-0 改指上游
+ *         uart0_ph_pins（pins = "PH20","PH21" / function = "uart0"）。
+ *      3) &gmac 的 &gmac_mii_pins、&ir 的 &s_ir_rx_pin 【一字不改】，
+ *         删掉重名定义后自动解析到上游正确节点。
+ *      4) &mdio 里重复的 #address-cells / #size-cells 删掉（上游
+ *         snps,dwmac-mdio 已自带），贴合官方 sina31s-sdk.dts 写法。
+ *    已核对上游原文，三组 label 名逐字一致，故引用无需改名。
+ *    绝不使用 dtc -f 强制输出：重复 label 会让引用落到不确定节点。
+ *
+ *  ★改动12/13（第六轮，两刀一起落地）—— 【本轮都已修正/回退，留档不抹账】
+ *    第一刀（★改动12）：phy1 的 compatible 换成 "ethernet-phy-id001c.c915"。
+ *      原意是让专用 PHY 驱动被选中，治 "Failed to reset the dma"。
+ *      后经源码 + 板上双重考证【判定写错，见 ★改动15】：该 ID 是 Realtek
+ *      RTL8211E 千兆 PHY，且 DT 带 ethernet-phy-idXXXX.XXXX 时内核走
+ *      phy_device_create() 直接注入、不读硬件 MDIO（官方 v6.12.119
+ *      fwnode_mdio.c / phy_device.c 逐字），sysfs 的 phy_id 是自证循环。
+ *    第二刀（★改动13）：在 &i2c1 下补 AXP221 最小节点 + DLDO1 真轨，
+ *      &gmac phy-supply 指向它、&pio 补 vcc-pa-supply。
+ *      上板 r8359 实锤：AXP221 读 ID 成功，但第一笔 I2C 写起
+ *      "I2C bus locked, block: 1, time_left: 0"（3.859245 起每 2.080s 共 16 次），
+ *      35.072531 "Failed to register dldo1" → 12.027480 gmac deferred probe
+ *      pending → 第一刀挂空挡。干净 rebind 三次复现同模式，结构性不通。
+ *
+ *  ★改动14（第七轮，回退第二刀）—— 板上已验，当前基线
+ *    改动（四处，全在本文件）：
+ *      1) &gmac 的 phy-supply 由 &reg_dldo1 改回 &reg_vcc3v3
+ *      2) 删掉 &i2c1 下整个 pmic@34（axp22x / dldo1）段，&i2c1 回到上游
+ *         默认 disabled，内核不实例化这条总线上的任何设备
+ *      3) 删掉 &pio 的 vcc-pa-supply（PA bank 回到 regulator-dummy，预期回归）
+ *      4) 删掉只为 pmic@34 引入的 irq.h 头文件
+ *    依据：官方 sun6i-a31.dtsi 的 gmac 节点本就不写 phy-supply，
+ *      整份 dtsi 无 vcc3v3 / reg_vcc —— 「内核不通过 regulator 管这路网口电」
+ *      就是上游基线，回退不是砍功能。
+ *    回退轮锚点：rootfs 236,910,592 B / 0xE1EF800；
+ *      fdt-1 23,988 B / crc32 160ad042 / sha1 efb7d0a272bbb1b6a1a9b65f9bc17a07e952fee6
+ *      （DTS 改过，与 r8359 的 1bfa040b / f3476665... 不同，确认没吃缓存旧 dtb）；
+ *      kernel sha1 6325d60d765f6f70d6fbf587c6d3e909b65fd79c。
+ *      内核版本串仍是 6.12.119 ... Thu Nov 26 02:26:57 2026 / r8359-bc7f99dd4，
+ *      与 r8359 逐字相同 —— 【锚点只能靠 FIT hash，不能靠版本串】。
+ *    板上结果：无 I2C bus locked / 无 dldo1 / devices_deferred 空 /
+ *      1.770106 打出 DWMAC1000 / 4.183049 绑 RTL8211E 千兆（错驱动，注入所致）；
+ *      39.899343 "Failed to reset the dma" 回归老基线红点；
+ *      0bda:0179 仍无枚举、wlan0 仍无。
+ *      DT 级复核：i2c@1c2b000/status = disabled、pmic@34 与 supply 属性均无匹配、
+ *      ethernet@1c30000/phy-supply 与 regulator-vcc3v3/phandle 同为 0x24。
+ *
+ *  ★改动15（本轮，唯一改动）—— 第一刀改回通用 c22，让内核真读硬件 ID
+ *    证据链（板上逐字 + 官方 v6.12.119 源码逐字）：
+ *      U-Boot "mii read 1 2 / 1 3" = 0243 / 0C54 → PHYID 0x02430C54；
+ *      "mii dump 1 0/1" pretty-print 与逐位解读一致（Power Down=0 / Link Up /
+ *      AN Complete / 100M FDX）；"mii read 1 0-5" range 六值全一致；
+ *      "mii read 1 16" = 0000（IP10XX_SPEC_CTRL_STATUS，APS 未开）；
+ *      "mdio list" = ethernet@1c30000: 1 - Generic PHY（U-Boot 侧绑定，
+ *      与内核侧 DT 注入硬绑 RTL8211E 是两回事，别混）。
+ *      官方 icplus.c:67 "#define IP101A_PHY_ID 0x02430c54"；驱动表两条
+ *      "ICPlus IP101A" / "ICPlus IP101G"，用 ip101a_g_has_page_register()
+ *      写 reg20 探测区分二者 —— 不预判最终绑哪条。
+ *      MDIO 统计（回退轮内核侧）：transfers 41 / reads 24 / writes 17 / errors 0，
+ *      mdio_bus.c 的 device 级组只统计 addr=1；但 0 errors 不等于读到有效数据
+ *      （从机不响应读回 0xFFFF 是正数，照样计 reads 不计 errors）。
+ *    改动：&mdio 的 phy1 只把 compatible 从
+ *      "ethernet-phy-id001c.c915" 换成 "ethernet-phy-ieee802.3-c22"。
+ *      官方 of_mdiobus_child_is_phy() 认 c22 → fwnode_mdiobus_register_phy()
+ *      里 fwnode_get_phy_id() 对该串返回 -EINVAL → 走 get_phy_device()
+ *      真读 MII_PHYSID1/2，顺带把「MDIO 通不通」一起验了。
+ *      （整行删掉 compatible 等价，但留 c22 更贴近上游写法。）
+ *      reg = <1> / phy-mode = "mii" / phy-handle / phy-supply 全部不动。
+ *    一次只动一个变量：第一刀这一处之外，.config / yml / diy-part2.sh /
+ *      kernel-patches/ 的 999-mv64xxx 补丁（已上板判无效、无害）一律不动。
+ *    验收口（进 shell 后按顺序）：
+ *      1) cat /sys/bus/mdio_bus/devices/stmmac-0:01/phy_id → 期望 0x02430c54
+ *         若 PHY 注册失败 / 读回全 1，反而直接坐实内核阶段 MDIO 或 PHY 有问题
+ *      2) cat 同目录 uevent、dmesg | grep -i -E 'ip101|icplus|PHY|stmmac'
+ *         → 期望驱动名 ICPlus IP101A 或 ICPlus IP101G，不再是 RTL8211E
+ *      3) dmesg | grep -i 'Failed to reset' → 看 DMA 红是否消失
+ *      4) 查看 /sys/class/net 下的接口 → 看 eth0 是否真起来
+ *    已知源码侧预期动作（不是异常）：绑上正确驱动后 ip101a_config_init()
+ *      会 phy_set_bits(phydev, 16, BIT(1)) 开 Auto Power Saving，
+ *      reg16 由 0000 变 0002 属正常；APS 是否影响 RXC 上板前不预判。
+ *    诚实代价：DMA 红可能仍在。6.12 stmmac_main.c:1228 设
+ *      mac_requires_rxc = true、mac_managed_pm = true，缺 6.18+ 那批
+ *      phylink_prepare_resume() 补丁 → 「内核 probe→open 之间把 PHY 挂起、
+ *      RXC 断掉 → dwmac_dma_reset() 写 SWR 后 200ms 不自清」仍是开着的推断，
+ *      不是结论。若红还在，下一刀才轮到源码侧查 PM / 给 MAC 打 resume，
+ *      【不是】把 ★改动13 的 TWI1 I2C 运行时注册原样贴回来。
+ *    判定口径（用户拍板）：网口 + WiFi 都能用且固件正常运行 → I2C 这条线
+ *      就不再回来；只有 DMA 红还在 / 0bda:0179 仍不枚举，才坐实必须回头攻电，
+ *      且那时也应换实现（U-Boot 侧确认 DLDO1/ALDO1、PHY resume、时钟侧）。
+ *      U-Boot 阶段 PHY 已 link up 说明 U-Boot 按 script.bin 配的电够用，
+ *      把「必须内核建模 DLDO1」推得更远，但不是证伪供电变量本身。
+ *    WiFi 不在这轮范围：一次只动一个变量。0bda:0179 双阶段不枚举、
+ *      ALDO1 未建模是原有缺口，等网口这轮出结论再单独开线。
+ *
+ *  编译与运行：
+ *    1) 放到内核树 arch/arm/boot/dts/allwinner/sun6i-a31s-mars-a31s.dts
+ *       （Linux 6.6+ DTS 按 vendor 分目录；6.1 及以前放 arch/arm/boot/dts/）
+ *    2) OpenWrt 侧 target/linux/sunxi/image/cortexa7.mk 加 Device 块，SOC 填 sun6i-a31s
+ *    3) .config 必须勾 CONFIG_TARGET_ROOTFS_CPIOGZ=y，否则推内存没有 rootfs
+ *    4) 产物: openwrt-sunxi-cortexa7-*-initramfs-kernel.bin
+ *       sunxi-fel write 0x43000000 <上面的bin> && sunxi-fel bootz 0x43000000
+ *       地址 0x43000000 取自本机 U-Boot 日志 "fatload nand 0 43000000 script.bin"
+ *       ★ 注意：上面第 4 条是旧版设计的历史记录，与板上实测跑通的
+ *         FIT + TFTP 裸 cpio + rdinit 链不符，【不要照它改回去】。
+ *    5) 全程只写 RAM，断电即恢复原安卓，NAND 一个字节不动
+ *
+ *  历史坑（别再踩）：
+ *    x 曾写成 #include "sun6i-a31.dtsi"  -> A31≠A31s，全盘时钟/引脚继承错误
+ *    x 曾写 compatible = "allwinner,sun6i-a31s","allwinner,sun6i-a31" -> 顺序反了
+ *    x 曾写 &mmc0 { status="okay"; non-removable } -> 无卡，内核 panic
+ *    x 曾写 root=/dev/mmcblk0p2 -> initramfs 下根本没有这个设备节点
+ *    x 曾抄 400M/1568M/16G 的 NAND 分区表 -> 本机实为 768M/2560M，照写会覆盖数据
+ *    x uart0 曾写 PH0/PH1 -> 实为 PH20/PH21，照抄会导致内核起来串口全黑
+ *    x LED 曾写 PH2（纯猜）-> ★改动4 实为 PH09（U-Boot 翻转实测）
+ *    x GMAC 组名曾写 gmac_pins_mii（猜）-> ★改动8 官方实为 gmac_mii_pins
+ *    x PHY 供电曾挂自造 3.3V -> ★改动8 改 &reg_dldo1 -> ★改动10 删 core dtsi
+ *      后该标签无定义源，回退 reg_vcc3v3 -> ★改动13 改为本文件自建真轨
+ *      -> ★改动14 整刀回退（I2C 结构性不通），当前 phy-supply = &reg_vcc3v3
+ *    x PHY 型号曾标 RTL8201F / 曾注入 RTL8211E 的 ID -> ★改动15 收回，
+ *      板上真身 IC+ IP101A/G，ID 0x02430C54，改回通用 c22 真读 MDIO
+ *    x 照抄官方 sina31s 的 LED(PH13)/HDMI/OTG -> 本机 PH13 是卡刷键、HDMI 是 GM7121
+ *    x 曾自造 gmac_mii_pins / s_ir_rx_pin / uart0_ph20_pins 三组
+ *      -> 上游全有，重名致 dtc duplicate_label 中断（★改动11 已删）
+ *    x dd bs=1M 在安卓 toybox 失效 -> 必须 bs=1024，也不认 status=progress
+ *    x 注释里出现 glob 星号斜杠会被 cpp 当成注释结束符提前闭合，
+ *      残留文本变成代码（★改动10 附带修复）—— 本文件注释内不写该串
+ * ============================================================
+ */
+
+/dts-v1/;
+#include "sun6i-a31s.dtsi"          /* [A] 必须是 a31s，不是 a31 */
+/*
+ * ★改动9（编译阻断级修复）：【不要】include "sun6i-a31s-sina31s-core.dtsi"
+ *
+ * 该文件第 43 行自带 "/dts-v1/;"，而本文件第 101 行已有版本声明，
+ * cpp 展开后文件中间又出现版本声明，dtc 直接报错退出：
+ *     Error: sun6i-a31s-sina31s-core.dtsi:43.1-9 syntax error
+ *     FATAL ERROR: Unable to parse input tree
+ * （43.1-9 即第 43 行行首 9 字符 = "/dts-v1/"，已核对上游原文确认）
+ *
+ * 删掉它【不丢任何符号】：
+ *   sun6i-a31s.dtsi            -> 上一行已直接 include（SoC/&pio/&gmac/&ir/&uart0）
+ *   sunxi-common-regulators    -> 本文件自带 reg_vcc3v3 / reg_vcc5v
+ *   &reg_dldo1                 -> ★改动14 已整刀回退，当前无任何引用
+ *   &mdio                      -> 标签本就来自 SoC dtsi，只需补 PHY 子节点
+ *   gmac_mii_pins/s_ir_rx_pin  -> 上游 sun6i-a31.dtsi 原生提供，
+ *                                ★改动11 已删本文件自造的重复附录
+ * 上游那份 dtsi 在主线里也只被 sina31s.dts 一家引用，非公共 SoC 头。
+ */
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/pinctrl/sun4i-a10.h>
+
+/*
+ * 注意：KEY_* / LED_FUNCTION_* 这几个宏的头文件路径在内核版本间挪过位置。
+ *   - 6.x : dt-bindings/input/linux-event-codes.h
+ *   - 5.x : dt-bindings/input/input.h
+ * 若编译时报 "KEY_RESTART undeclared"，把下面这行换成 6.x 的那个路径。
+ * 本文件只在 gpio-keys 里用到一个 KEY_RESTART，实在不行可以直接写 <0x198> 绕开。
+ */
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
+
+/ {
+    /*
+     * [A] compatible 格式：先"厂商,板名"，再"厂商,SoC名"。
+     * 顺序不能反 —— 内核按这个列表从头匹配 machine desc，
+     * SoC 名放第一位会匹配到 A31 通用项，时钟和引脚全错。
+     */
+    model = "MARS A31s TV Box (inphic-i9)";
+    compatible = "inphic,mars-a31s", "allwinner,sun6i-a31s";
+
+    /*
+     * [A] SDRAM 基址 0x40000000，容量 1GB = 0x40000000
+     * 主线内核下 U-Boot 会自行修正实际大小（dram_para_set 已跑通），
+     * 这里声明只是给早启动阶段看的。
+     * 三证：boot0 "dram size=1024" / U-Boot "DRAM: 1 GiB" /
+     *      /proc/iomem 末址 0x7fffffff
+     */
+    memory@40000000 {
+        device_type = "memory";
+        reg = <0x40000000 0x40000000>;
+    };
+
+    aliases {
+        serial0 = &uart0;           /* [A] TTL 调试口，必须保留 */
+        ethernet0 = &gmac;          /* [A] 固定 eth0，防止按探测顺序改名 */
+    };
+
+    chosen {
+        /*
+         * [A] 启动参数 —— FEL/initramfs 专用，与 SD/NAND 方案完全不同
+         *
+         *   console=ttyS0,115200 -> 调试串口（PH20/PH21，接 TTL 那个口）
+         *                           实测原厂 bootargs 同值；官方 sina31s
+         *                           stdout-path 也写 115200n8，三处一致
+         *   earlyprintk          -> 内核解压阶段就出字，卡死在 early boot 时能定位
+         *   loglevel=8           -> 全量日志。第一次跑必开，定稿后再降到 4
+         *                           （原厂 Android 用 loglevel=4）
+         *   vmalloc=384M         -> 取自原厂实测 bootargs；/proc/meminfo
+         *                           VmallocTotal=385024 kB 印证
+         *
+         * 【没有 root= 参数，这是故意的】
+         *   rootfs 已经打进内核镜像（initramfs），内核自己挂 rootfs，
+         *   写 root=/dev/xxx 反而会让它去找不存在的设备然后 panic。
+         *   ★ 注意：原厂 Android 是 root=/dev/system init=/init —— 那是
+         *   全志私有 nftl 设备名 + Android init，【绝不可照抄】，
+         *   主线内核没有 nftl 驱动，照抄必卡启动。
+         *   等将来真要落 NAND，再改 ubi.rootfstype=ubi ubi.mtd=X root=ubi0:xxx
+         */
+        bootargs = "console=ttyS0,115200 earlyprintk loglevel=8 vmalloc=384M";
+        stdout-path = "serial0:115200n8";
+    };
+
+    /* ========================================================
+     *  供电与时钟的固定稳压器
+     *  主线 sunxi 驱动（USB PHY / MMC / 音频）会去查这些 supply，
+     *  不声明会刷一堆 "XXX supply not found, using dummy regulator" 的噪声。
+     *  这些是板子上本来就有的固定 3.3V/5V，不是 PMIC 可调轨。
+     *  ★改动14 后：&gmac 的 phy-supply 已回退到 reg_vcc3v3，
+     *    这是无 GPIO 的 always-on 假轨，内核账本记 3300mV、物理上不动作；
+     *    这是官方 sun6i-a31.dtsi 的本来形态（gmac 不写 phy-supply），
+     *    U-Boot 按 script.bin 配好的 DLDO1 电压原样保持，内核不碰。
+     *    回退轮 regulator_summary 实锤 1c30000.ethernet-phy 挂在 vcc3v3 下。
+     * ======================================================== */
+    reg_vcc3v3: regulator-vcc3v3 {
+        compatible = "regulator-fixed";
+        regulator-name = "vcc3v3";
+        regulator-min-microvolt = <3300000>;
+        regulator-max-microvolt = <3300000>;
+        regulator-always-on;
+        regulator-boot-on;
+    };
+
+    reg_vcc5v: regulator-vcc5v {
+        compatible = "regulator-fixed";
+        regulator-name = "vcc5v";
+        regulator-min-microvolt = <5000000>;
+        regulator-max-microvolt = <5000000>;
+        regulator-always-on;
+        regulator-boot-on;
+    };
+
+    /* ========================================================
+     *  [A] GPIO 按键 —— 恢复/卡刷键
+     *  ★改动2：PH0 → PH13
+     *    fex [card_boot] sprite_gpio0 = port:PH13<1><default><default><1>
+     *    fex [boot_init_gpio] gpio_pin_1 = port:PH13（输出高）
+     *    U-Boot 寄存器实读印证: PH CFG1=0x77133372 (PH13 mux=1 输出)
+     *                          PH DAT  =0x00002000 (bit13 = 1 高电平)
+     *    PH13 = 7 * 32+13 = 237。原写 PH0（index 224）无依据，已废弃。
+     *  ⚠️ 官方 sina31s-sdk.dts 把 PH13 用作状态 LED —— 那是开发板的接法，
+     *     本机 PH13 是卡刷键、状态灯是 PH09，【不要照抄官方】。
+     *  若串口出现 "gpio-keys: no keys defined"，去 b_nandc.bin 原厂 DTB 核对。
+     * ======================================================== */
+    gpio-keys {
+        compatible = "gpio-keys";
+        autorepeat;
+
+        key-recovery {
+            label = "Recovery";
+            linux,code = <KEY_RESTART>;
+            gpios = <&pio 7 13 GPIO_ACTIVE_LOW>;    /* ★改动2: PH13, index 237 */
+            wakeup-source;
+        };
+    };
+
+    /* ========================================================
+     *  [A] 状态 LED —— 蓝灯 PH09，U-Boot 实测翻转确认
+     *  ★改动4：PH2 → PH9（原为 [C] 级猜测，已升为 [A] 级）
+     *    实测（U-Boot 命令行）：
+     *      mw.l 0x01C2090C 0x00000000  -> 蓝灯灭（PH 全组拉低）
+     *      mw.l 0x01C2090C 0x00000200  -> 蓝灯亮（只拉 PH09 高）
+     *    三处互证：fex ninss_gpio=PH9<1>末位高 / CFG1=0x77133372 / DAT bit9=1
+     *    极性：高电平亮 -> GPIO_ACTIVE_HIGH；PH09 = 7*32+9 = 233
+     *
+     *  红灯：PA/PH/PC/PF/PG/PL 六组扫过全无反应，/sys/class/leds 不存在，
+     *      留 TODO（可能在 PB/PD/PE，或接 AXP221 CHGLED）。
+     * ======================================================== */
+    leds {
+        compatible = "gpio-leds";
+
+        /* ★改动10（本轮红点）：DTS label 只允许 [A-Za-z_][A-Za-z0-9_]*，
+         *   不能含连字符。原 "led-status:" 让 dtc 把整串当节点名，
+         *   随后撞上 ":" 在 255.19-20 报 syntax error。
+         *   节点名 "status" 不变；全文无 &led-status 引用，改 label 无副作用。 */
+        led_status: status {
+            function = LED_FUNCTION_STATUS;
+            color = <LED_COLOR_ID_BLUE>;            /* ★改动4: 实测蓝灯 */
+            gpios = <&pio 7 9 GPIO_ACTIVE_HIGH>;    /* ★改动4: PH09, index 233 */
+            default-state = "on";
+            linux,default-trigger = "heartbeat";    /* 灯亮=内核跑到 pinctrl */
+        };
+    };
+
+    /* ========================================================
+     *  ★改动8/11: 删掉自造的 "ir" 节点内容与自定义 ir_pl4_pin，
+     *  改用官方 sina31s 的写法 —— 只开 &ir 并指向 s_ir_rx_pin。
+     *  &ir 节点本体（compatible / clocks / clock-names / resets /
+     *  interrupts / reg）由上游 sun6i-a31.dtsi 提供，本文件只补 pinctrl
+     *  与 status。s_ir_rx_pin 同样来自上游 r_pio（pinctrl@1f02c00）：
+     *      s_ir_rx_pin: s-ir-rx-pin { pins = "PL4"; function = "s_ir"; };
+     *  与 fex [ir_para] ir_rx = port:PL04<2> 完全吻合。
+     *  电源键码 0x1A, addr 0xFB04；键码表另配 /etc/rc_keymaps，第一阶段可不管。
+     * ======================================================== */
+};
+
+/* ============================================================
+ *  ★改动11: 本文件【不再自定义任何 pinctrl 组】。
+ *
+ *  已核对上游 sun6i-a31.dtsi 原文（编译机 6.12 树），以下三组原生存在：
+ *    pio   (pinctrl@1c20800):
+ *      uart0_ph_pins : uart0-ph-pins { pins = "PH20","PH21"; function = "uart0"; };
+ *      gmac_mii_pins : gmac-mii-pins { 18 根 PA 脚; function = "gmac"; };
+ *    r_pio (pinctrl@1f02c00):
+ *      s_ir_rx_pin   : s-ir-rx-pin   { pins = "PL4"; function = "s_ir"; };
+ *
+ *  原先自造的 uart0_ph20_pins / gmac_mii_pins / s_ir_rx_pin 全部删除：
+ *    - 后两者与上游 label 重名 -> dtc 报 duplicate_label（第三个红点）
+ *    - 自造 IR 组还挂错控制器、function 写错、MII 引脚列表也不对
+ *  引用直接改用上游标签，一个硬件值都没重猜。
+ *
+ *  ★改动14: &pio 的 vcc-pa-supply 也已删除（原本指向 dldo1）。
+ *    PA bank 回到 regulator-dummy，回退轮 1.561043 的
+ *    "supply vcc-pa not found, using dummy regulator" 是预期回归，不是故障。
+ * ============================================================ */
+
+/* ============================================================
+ *  ★改动13 的 &i2c1 / pmic@34 / dldo1 整段【已由 ★改动14 删除】。
+ *
+ *  留档原因（不抹账）：该刀曾上板 r8359，AXP221 读 ID 成功但
+ *  I2C bus locked 三次独立复现（开机 / bind / rebind），dldo1 注册失败
+ *  导致 gmac deferred probe pending。本机 TWI1 / 0x34 的硬件依据仍成立，
+ *  但「在 TWI1 上靠 I2C 运行时注册 regulator」这条实现层已判定结构性不通。
+ *
+ *  当前状态：&i2c1 保持上游 sun6i-a31.dtsi 默认 status = "disabled"，
+ *  本文件不写任何 &i2c1 覆盖段、不写任何 PMIC 节点、不写 vcc-pa-supply，
+ *  也不 include axp22x.dtsi 或 core dtsi。内核本轮完全不碰这条 I2C 总线。
+ *  回退轮板上 DT 级复核：i2c@1c2b000/status = disabled，
+ *  pmic@34 与 supply 属性 glob 均无匹配。
+ *
+ *  ★改动14 同时删掉了只为 pmic@34 的 IRQ_TYPE_LEVEL_LOW 引入的 irq.h，
+ *  全文再无该宏引用；本轮 ★改动15 也不重新引入。
+ * ============================================================ */
+
+/* ============================================================
+ *  UART0 —— 调试串口
+ *  [A] 必须 okay，否则内核起来后一片黑
+ *  ★改动1/11：最终 pinctrl-0 = <&uart0_ph_pins>（上游 sun6i-a31.dtsi
+ *    原生组，pins = "PH20","PH21" / function = "uart0"）。
+ *    自造 uart0_ph20_pins 已删（★改动11），避免留下悬挂引用。
+ *    依据 fex [uart_para] + /proc/iomem "sw_serial" 双证
+ * ============================================================ */
+&uart0 {
+    pinctrl-names = "default";
+    pinctrl-0 = <&uart0_ph_pins>;                   /* ★改动11: 上游实名 */
+    status = "okay";
+};
+
+/* ============================================================
+ *  GMAC —— 百兆以太网
+ *
+ *  [A] 实测依据：
+ *      /sys/class/mdio_bus/        -> stmmac-0
+ *      /sys/bus/mdio_bus/devices/  -> stmmac-0:01   ← PHY 地址 = 1
+ *      /proc/iomem "01c30000-01c31054 : sunxi_gmac" 印证基址
+ *      fex [gmac_para] gmac_interface=1 (MII，16 根数据线，非 RMII)
+ *                      gmac_power = "axp22_dldo1"
+ *      U-Boot "mii read 1 2 / 1 3" = 0243 / 0C54  → PHYID 0x02430C54
+ *  [B] 官方 sina31s-sdk.dts 同款写法：
+ *      pinctrl-0 = <&gmac_mii_pins> / phy-mode = "mii" /
+ *      phy-handle = <&phy1>
+ *
+ *  phy-supply 沿革（四轮，当前停在 ★改动14）：
+ *    ★改动8 指 &reg_dldo1 → ★改动10 删 core dtsi 后标签悬挂，
+ *    临时回退 reg_vcc3v3 → ★改动13 本文件自建 &reg_dldo1 真轨
+ *    → ★改动14 整刀回退到 &reg_vcc3v3。
+ *    官方 sun6i-a31.dtsi 的 gmac 根本不写 phy-supply，整份 dtsi 无
+ *    vcc3v3 / reg_vcc —— 本行是板级额外加的假轨，不是上游必需项。
+ *    回退理由与板上结果见文件头 ★改动14，此处不重复。
+ *
+ *  39.899343 "Failed to reset the dma" 是回退轮老基线红点（非新故障）：
+ *    stmmac_init_dma_engine() 调 stmmac_reset() → dwmac_dma_reset() 写
+ *    DMA_BUS_MODE_SFT_RESET 后 readl_poll_timeout(10ms, 200ms) 等自清超时。
+ *    官方 stmmac_main.c:1228 设 mac_requires_rxc = true。根因未坐实，
+ *    ★改动15 先修「绑错驱动」这一个变量。
+ *
+ *  若 ifconfig eth0 up 报 "PHY connection failure"，【一次只动一个变量】：
+ *    1) 确认 gmac_mii_pins 由上游 sun6i-a31.dtsi 提供（★改动11 已核对原文）
+ *    2) 才去试 phy-mode = "rmii" + rmii 引脚组
+ *    3) 查 PHY 是否被内核挂起（对照 U-Boot 的 BMCR 3100 / BMSR 786D）
+ *       ★改动10 附带修复：原写法含 glob 星号斜杠，会被 cpp 当成注释结束符
+ *       提前闭合本注释块，残留文本变成代码，又是下一个语法红点。
+ * ============================================================ */
+&gmac {
+    pinctrl-names = "default";
+    pinctrl-0 = <&gmac_mii_pins>;                   /* ★改动8: 官方实名 */
+    phy-mode = "mii";                               /* [A] 16 根数据线 = MII */
+    phy-handle = <&phy1>;                           /* ★改动8: 与官方标签对齐 */
+    phy-supply = <&reg_vcc3v3>;                     /* ★改动14: 回退到假轨/上游基线 */
+    status = "okay";
+};
+
+/*
+ * ★改动10/11: 全文【唯一】的 &mdio 块与 phy1 定义。
+ *   &mdio 标签由上游 sun6i-a31.dtsi 的 gmac 节点内提供，且已自带
+ *   #address-cells / #size-cells（compatible = "snps,dwmac-mdio"），
+ *   本文件不再重复声明，只补 PHY 子节点。
+ *   官方 sina31s-sdk.dts 与本机实测同写 reg = <1>，两源互证。
+ */
+&mdio {
+    phy1: ethernet-phy@1 {
+        reg = <1>;                                  /* [A] 实测地址，非 0 */
+        /*
+         * ★改动15（本轮唯一改动，替代 ★改动12）：
+         *   ★改动12 写 "ethernet-phy-id001c.c915" 是【错的】——
+         *   那是 Realtek RTL8211E 千兆的 ID，且 DT 带该串时内核走
+         *   phy_device_create() 直接注入、不读硬件 MDIO
+         *   （官方 v6.12.119 fwnode_mdio.c / phy_device.c 逐字实锤）。
+         *   U-Boot "mii read 1 2 / 1 3" = 0243 / 0C54 才是板上真值
+         *   → PHYID 0x02430C54 = IC+ IP101A / IP101G（10/100 MII）。
+         *
+         *   改回通用 c22：官方 of_mdiobus_child_is_phy() 认该串 →
+         *   fwnode_mdiobus_register_phy() 里 fwnode_get_phy_id() 对 c22
+         *   返回 -EINVAL → 走 get_phy_device() 真读 MII_PHYSID1/2，
+         *   顺带把「内核阶段 MDIO 通不通」一起验了。
+         *   （整行删掉 compatible 等价，但留 c22 更贴近上游写法。）
+         *
+         *   期望绑到 icplus.c 的 "ICPlus IP101A" 或 "ICPlus IP101G"，
+         *   两者由 ip101a_g_has_page_register() 写 reg20 探测区分，不预判。
+         *   详细证据链、验收口与诚实代价见文件头 ★改动15。
+         */
+        compatible = "ethernet-phy-ieee802.3-c22";
+    };
+};
+
+/* ============================================================
+ *  ★改动8/11: IR —— 官方写法。
+ *  s_ir_rx_pin 由上游 sun6i-a31.dtsi 的 r_pio (pinctrl@1f02c00) 提供，
+ *  本文件删掉自造同名组后，该引用自动落到正确节点。
+ * ============================================================ */
+&ir {
+    pinctrl-names = "default";
+    pinctrl-0 = <&s_ir_rx_pin>;                     /* ★改动8: 官方组名 */
+    status = "okay";
+};
+
+/* ============================================================
+ *  USB —— WiFi 的生命线
+ *
+ *  [A] RTL8188ETV 挂 USB（0bda:0179），USB 不起来 WiFi 就没戏。
+ *  日志显示 WiFi 在总线 1 -> EHCI1/OHCI1。fex wifi_usbc_id=1 印证。
+ *  官方 sina31s 也开 ehci0/ehci1/ohci1，策略互相印证（本文件多开 ohci0，
+ *  全速兼容、无设备不枚举，无副作用）。
+ *  回退轮实测 U 盘在 usb 2-1（EHCI 1c1b000，bus 2），编号漂移不影响判断。
+ *
+ *  [A] VBUS：fex [usbc0]/[usbc1] usb_drv_vbus_gpio 为空 -> PMU 直供；
+ *      只有 [usbc2] 用 PC27。故 USB0/1 写常开 5V 是对的。
+ *      若 lsusb 看不到 0bda:0179，九成是 AXP221 ALDO1（wifi_power）没开，
+ *      【不要】盲写 GPIO（写错脚会把 USB 口电搞反）。
+ *      r8359（有 DLDO1 真轨）与回退轮（PMIC 整段删掉）双轮都没有
+ *      0bda:0179 枚举行 → 「内核是否建模 DLDO1」这个变量已排除；
+ *      ALDO1 未建模是原有缺口，本轮 ★改动15 不涉及 WiFi，单独开线再验。
+ * ============================================================ */
+&usbphy {
+    status = "okay";
+    usb1_vbus-supply = <&reg_vcc5v>;                /* [A] PMU 直供 */
+};
+
+&ehci0 { status = "okay"; };    /* [A] USB 通道 0 高速 */
+&ohci0 { status = "okay"; };    /* [A] USB 通道 0 全速（本文件额外开的） */
+&ehci1 { status = "okay"; };    /* [A] USB 通道 1 高速 —— WiFi 在这条上 */
+&ohci1 { status = "okay"; };    /* [A] USB 通道 1 全速 */
+
+/* ============================================================
+ *  以下硬件，本阶段【故意不写】，留档说明原因，免得以后又有人加回来
+ * ============================================================
+ *
+ *  【nand / nandc 控制器 + 分区表】—— 本阶段一行都不写
+ *     NAND 里是完整可用的安卓，备份已在电脑上。主线 sunxi-nand 驱动
+ *     【极性敏感】，一旦挂上扫描可能触发擦写/坏块表更新，直接毁原系统。
+ *     参数已备齐（页8192/OOB640/块2MiB/ECC20bit@1024B/4片选/
+ *     nand_p0=0x28010020 / nand_p1=0x00eeeeee），等 FEL 方案全绿后
+ *     单独开 nand-part.dtsi 挂进来。分区照抄（★改动6 已校准）：
+ *       bootloader 16M / env 16M / boot 16M / system 768M / misc 16M /
+ *       recovery 32M / private 16M / databk 128M / data 2560M /
+ *       cache 32M(★非512M) / UDISK 剩余(约 9714M)
+ *
+ *  【mmc0 / SD 卡槽】—— ★改动7：卡槽硬件在，但无卡，本阶段仍不声明
+ *     日志 "mmc 0 cmd 8 timeout" = 无卡响应；fex sdc_used=1 + PA4 CD 脚。
+ *     官方 sina31s-sdk.dts 同写 cd-gpios = <&pio 0 4 GPIO_ACTIVE_LOW>（PA4）。
+ *     声明它会让内核轮询空卡槽，rootfs 找不到直接 panic。
+ *     等落 NAND / 插 SD 启动再开：
+ *       &mmc0 { vmmc-supply = <&reg_dcdc1>; bus-width = <4>;
+ *               cd-gpios = <&pio 0 4 GPIO_ACTIVE_LOW>; status = "okay"; };
+ *
+ *  【mmc1 / SDIO】—— fex 标 sdc_isio=1（PG00~PG05），但 WiFi 走 USB，
+ *     本机该总线挂了什么未知，等原厂 DTB 出来再定。
+ *
+ *  【disp / hdmi / tv / lcd】—— 主线无驱动，且本机与官方不同
+ *     HDMI 是外接 GM7121 编码器（fex tv_module_name="gm7121"），
+ *     【不是】SoC 内置 HDMI PHY。官方 sina31s 的 &hdmi / hdmi-connector /
+ *     &de 是开发板内置 HDMI，【不可照抄】，写了也不出图。
+ *     U-Boot 日志: output_type=3 / mode=5 / "[TV] gm7121_module_init finish!"
+ *     调试期只用 TTL 串口（PH20/PH21）。
+ *
+ *  【codec / spdif / lradc 按键】—— 官方 sina31s 有，本机未验证
+ *     fex 里 audio/lradc 相关段未实锤，第二阶段再验，先不加。
+ *
+ *  【BT / RTL8723BS】—— 后补
+ *     fex bt_uart_id=2 -> UART2 (PG06/PG07)。日志有 rtk_btusb，
+ *     走 USB 枚举，DTS 零节点，只需 .config 勾 kmod-btrtl + 固件。
+ *
+ *  【AP6181 / 触摸屏 / 摄像头 / 3G / G-sensor】—— 空贴或未装配
+ *     fex 里 rtp/ctp/lcd/vip/3g/gsensor 全 used=0，一个字都不要加。
+ *
+ *  【AXP221 全部 regulator 轨】—— ★改动14 后本文件【完全不声明】PMIC 节点。
+ *     硬件上 AXP221 在 TWI1 / 0x34（fex 实锤），U-Boot 已按 script.bin
+ *     配好七路电压；内核不注册就不会在 late_init 关掉它们。
+ *     尤其 ALDO1（WiFi 供电）仍未建模，是 0bda:0179 不枚举的原有缺口，
+ *     等 WiFi 单独开线时再评估。完整七路映射等 b_nandc.bin 原厂 DTB
+ *     比对后再补；手写容易把 DLDO1(网口)/ALDO1(WiFi) 配错导致外设没电。
+ *     ★改动13 那套「TWI1 + I2C 运行时注册 dldo1」已上板证死，别贴回来。
+ *
+ *  【红灯 GPIO】—— TODO
+ *     六组扫过无反应 + /sys/class/leds 不存在。要么在 PB/PD/PE，
+ *     要么接 AXP221 CHGLED（插 USB 充电时若亮/闪即是，届时用
+ *     axp221-chgled 而非 gpio-leds）。
+ * ============================================================
+ */
+
+/* ============================================================
+ *  ★改动11: 【原「自定义 pinctrl 附录」整块已删除】
+ *
+ *  这里曾有 &pio { gmac_mii_pins / s_ir_rx_pin } 两组自造定义，
+ *  是 ★改动9 删掉 core dtsi 时「怕丢符号」补上的，结果补成了重复：
+ *    - gmac_mii_pins / s_ir_rx_pin 与上游 sun6i-a31.dtsi 的 label 重名
+ *      -> dtc checks 阶段 duplicate_label（第三个红点 + 排队的一颗）
+ *    - 自造 IR 组挂在 pio 而非 r_pio、function 写成 "ir" 而非 "s_ir"
+ *    - 自造 MII 引脚列表与上游不符
+ *  上游原文已核实：这两组 label 名与我们的引用逐字一致，故
+ *    &gmac { pinctrl-0 = <&gmac_mii_pins>; }  不改
+ *    &ir   { pinctrl-0 = <&s_ir_rx_pin>;  }  不改
+ *  删除自造定义后，引用自动落到上游正确节点。
+ *
+ *  ★改动13 曾给 &pio 补过 vcc-pa-supply（supply 属性，不是引脚组），
+ *  ★改动14 已一并删除，当前本文件无任何 &pio 覆盖段。
+ *
+ *  【不要再往这里加自定义引脚组】—— 需要新组时先查上游
+ *  arch/arm/boot/dts/allwinner/sun6i-a31.dtsi 的 pio / r_pio 节点。
+ * ============================================================ */
+
+/*
+ * ★改动10 记录：附录里原先那份 &mdio + phy1 已删除。
+ *   它和 GMAC 章节的 &mdio 构成 duplicate label "phy1" +
+ *   duplicate node "ethernet-phy@1"，是删 core dtsi 时的收尾残留。
+ *   全文现在只在 GMAC 章节保留一份，&mdio 标签由上游 SoC dtsi 提供。
+ *
+ * ===== 配套：OpenWrt 侧（不进 DTS）=====
+ * /etc/config/network 里写死 eth0 MAC（★改动5）：
+ *   config device
+ *       option name 'eth0'
+ *       option macaddr '1E:47:EC:5F:E9:D9'
+ * 原因：FEL 启动不跑原厂 U-Boot 的 SID 烧录逻辑，eth0 MAC 可能每次变。
+ *
+ * ===== 下轮上板注意（★改动15 轮）=====
+ * - DTS 改过 → fdt-1 的 crc32 / sha1 必然不再是回退轮的
+ *   160ad042 / efb7d0a272bbb1b6a1a9b65f9bc17a07e952fee6；
+ *   iminfo 仍应 hash OK，若 hash 没变 = 编进了缓存旧 dtb，别往下走。
+ * - bootm 的 SIZE 用本轮 tftpboot 回显的 Bytes transferred，
+ *   别复用回退轮的 0xE1EF800；FIT 与裸 cpio 必须同轮全换。
+ * - U-Boot 环境变量断电全失，整条重敲；编译日志顺手核
+ *   503-backports-adapt-stable-wireless-apis.patch 已应用、
+ *   不再出现删 shim 的 999；sdcard boot.scr 红点照红照收。
+ * - 关机前另存完整串口日志，U-Boot mii 只读轮锚点
+ *   （PHYID 0x02430C54 / BMCR 3100 / BMSR 786D / reg16 0000）
+ *   与本轮 fdt hash 一起记，别和 r8359 / 回退轮混用。
+ */
