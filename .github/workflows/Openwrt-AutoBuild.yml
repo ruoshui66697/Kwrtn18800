@@ -268,7 +268,7 @@ jobs:
       with:
         name: ${{ env.VERSION }}_${{matrix.target}}
         path: |
-          openwrt/bin/targets/
+          openwrt/bin/targets/*/*/*infik_sina31s*
 
     - name: Create release
       id: create_release
