@@ -56,6 +56,8 @@ PY
 if ! grep -q 'CONFIG_TARGET_DEVICE_sunxi_cortexa7_DEVICE_infik_sina31s' .config; then
   echo "CONFIG_TARGET_DEVICE_sunxi_cortexa7_DEVICE_infik_sina31s=y" >> .config
 fi
-
+mkdir -p target/linux/sunxi/dts target/linux/sunxi/patches-6.12
+cp -f devices/sunxi_cortexa7/dts/sun6i-a31s-sina31s.dts target/linux/sunxi/dts/
+cp -f devices/sunxi_cortexa7/patches/999-stmmac-phylink-prepare-resume.patch target/linux/sunxi/patches-6.12/
 # 刷新时间戳，保证 defconfig 重新扫描板型清单
 touch "$IMG_MK" target/linux/sunxi/Makefile
