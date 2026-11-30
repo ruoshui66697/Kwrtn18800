@@ -12,24 +12,50 @@ jobs:
         with:
           ref: nand-a31s
 
-      - name: Install dtc
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq device-tree-compiler
-
-      - name: Build the dtb from the modified DTS
+      # 不装任何系统包：runner 自带 flex / bison / gcc，Linux 源码自带 scripts/dtc。
+      # 上一版 apt 取 security.ubuntu.com 的 deb 网络抖动失败，整步换成现编 dtc。
+      - name: Prepare kernel dts / bindings / dtc source
         run: |
+          command -v gcc  >/dev/null || { echo "runner 缺 gcc";   exit 1; }
+          command -v flex >/dev/null || { echo "runner 缺 flex";  exit 1; }
+          command -v bison >/dev/null || { echo "runner 缺 bison"; exit 1; }
           git clone --depth 1 --branch v6.12 --filter=blob:none --sparse \
             https://github.com/torvalds/linux.git /tmp/linux
           cd /tmp/linux
-          git sparse-checkout set arch/arm/boot/dts/allwinner include/dt-bindings include/uapi/linux
+          git sparse-checkout set \
+            arch/arm/boot/dts/allwinner \
+            include/dt-bindings \
+            include/uapi/linux \
+            scripts/dtc
+
+      - name: Build dtc from kernel source
+        run: |
+          cd /tmp/linux/scripts/dtc
+          bison -d -o dtc-parser.tab.c dtc-parser.y
+          flex  -o dtc-lexer.tab.c  dtc-lexer.l
+          gcc -O2 -I. -Ilibfdt -w -o /tmp/dtc \
+            dtc.c flattree.c fstree.c data.c livetree.c srcpos.c \
+            treesource.c checks.c util.c yamltree.c \
+            dtc-parser.tab.c dtc-lexer.tab.c \
+            libfdt/*.c
+          /tmp/dtc --version
+
+      - name: Build the dtb from the modified DTS
+        run: |
           cp "$GITHUB_WORKSPACE/devices/sunxi_cortexa7/dts/sun6i-a31s-sina31s.dts" \
-             arch/arm/boot/dts/allwinner/sun6i-a31s-sina31s.dts
-          cd arch/arm/boot/dts/allwinner
+             /tmp/linux/arch/arm/boot/dts/allwinner/sun6i-a31s-sina31s.dts
+          cd /tmp/linux/arch/arm/boot/dts/allwinner
+          # git clone 保留了 dt-bindings/input/linux-event-codes.h 的符号链接，
+          # cpp 用 -I /tmp/linux/include 即可直接展开，无需补头。
           cpp -E -P -nostdinc -I . -I .. -I /tmp/linux/include \
               -undef -D__DTS__ -x assembler-with-cpp \
               sun6i-a31s-sina31s.dts -o /tmp/sina31s.pre.dts
-          dtc -I dts -O dtb -o "$GITHUB_WORKSPACE/sun6i-a31s-sina31s.dtb" /tmp/sina31s.pre.dts
-          echo "=== 核验 nand 节点确实编进去了 ==="
-          dtc -I dtb -O dts "$GITHUB_WORKSPACE/sun6i-a31s-sina31s.dtb" | grep -A8 'nand@1c03000'
+          /tmp/dtc -I dts -O dtb \
+              -o "$GITHUB_WORKSPACE/sun6i-a31s-sina31s.dtb" /tmp/sina31s.pre.dts
+          echo "=== 自检：nand 节点必须真的编进去了 ==="
+          /tmp/dtc -I dtb -O dts "$GITHUB_WORKSPACE/sun6i-a31s-sina31s.dtb" \
+              | grep -A8 'nand@1c03000'
+          ls -l "$GITHUB_WORKSPACE/sun6i-a31s-sina31s.dtb"
 
       - name: Upload dtb only
         uses: actions/upload-artifact@v4
