@@ -61,3 +61,33 @@ cp -f devices/sunxi_cortexa7/dts/sun6i-a31s-sina31s.dts target/linux/sunxi/dts/
 cp -f devices/sunxi_cortexa7/patches/999/999-stmmac-phylink-prepare-resume.patch target/linux/sunxi/patches-6.12/
 # 刷新时间戳，保证 defconfig 重新扫描板型清单
 touch "$IMG_MK" target/linux/sunxi/Makefile
+
+# ---------------------------------------------------------------
+# 认盘轮：把 sunxi NAND 控制器驱动编进内核（=y，不是模块）
+#
+# 为什么写在这里，而不是 devices/sunxi_cortexa7/.config：
+#   顶层 .config 只认 CONFIG_PACKAGE_* / CONFIG_TARGET_* 这类 OpenWrt 符号；
+#   CONFIG_MTD_NAND_SUNXI 是 Linux Kconfig 符号，顶层没有声明，
+#   写进 .config 会被 make defconfig 当未知符号清掉。
+#   OpenWrt 25.12 也没有 kmod-mtd-nand-sunxi 这个包可选。
+#   target/linux/sunxi/config-6.12 是 sunxi 的内核配置片段，生成内核
+#   .config 时会覆盖 generic/config-6.12 里的 is not set；
+#   CONFIG_ARCH_SUNXI=y 已在该片段里，驱动依赖齐。
+# ---------------------------------------------------------------
+KCFG=target/linux/sunxi/config-6.12
+if [ ! -f "$KCFG" ]; then
+  echo "!!! $KCFG not found, abort" >&2
+  exit 1
+fi
+if ! grep -q '^CONFIG_MTD_NAND_SUNXI=y' "$KCFG"; then
+  cat >> "$KCFG" <<'EOF'
+CONFIG_MTD_RAW_NAND=y
+CONFIG_MTD_NAND_ECC=y
+CONFIG_MTD_NAND_SUNXI=y
+EOF
+fi
+touch "$KCFG"
+
+# CI 日志早验：这一步几秒就跑完，不用等两小时才发现没生效
+echo "=== sunxi NAND kernel config ==="
+grep -E '^CONFIG_MTD_(RAW_NAND|NAND_ECC|NAND_SUNXI)=' "$KCFG"
