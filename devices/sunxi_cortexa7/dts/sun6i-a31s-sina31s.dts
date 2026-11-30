@@ -206,6 +206,37 @@
  *    WiFi 不在这轮范围：一次只动一个变量。0bda:0179 双阶段不枚举、
  *      ALDO1 未建模是原有缺口，等网口这轮出结论再单独开线。
  *
+ *  ★改动16（认盘轮，本轮唯一改动）—— 补 NAND 控制器与只读探测分区
+ *    以本仓库为准；板上那份早期测试件 DTS 不作依据。
+ *    落笔范围：本文件 1 处，零新增文件；diy.sh / workflow / .config 不动。
+ *    节点（挂根节点下，不依赖上游 nfc label，主线 sun6i-a31.dtsi 没有该节点）：
+ *      compatible = "allwinner,sun4i-a10-nand"
+ *        —— 主线 binding 无 sun6i-a31 专属项；2015 年 U-Boot 给 A31 补
+ *           nfc 节点用的是 "allwinner,sunxi-nand"，Hans de Goede review
+ *           逐字纠正为 "allwinner,sun4i-a10-nand"，A31 NFC 本就是 sun4i 系。
+ *           备选 allwinner,sun8i-a23-nand-controller（编一次看 probe 再定）。
+ *      reg <0x01c03000 0x1000> / interrupts <GIC_SPI 70 IRQ_TYPE_LEVEL_HIGH>
+ *        —— 中断号取自 2015 A31 patch 的 nfc 节点，主线 A23 binding 示例同 70；
+ *           A31 的 spi0~3 是 65~68，70 紧随其后。probe 静默失败与「DTS 写错」
+ *           表现一样，都查不到 /proc/mtd，故首轮必须看 dmesg 区分。
+ *      clocks <&ccu CLK_AHB1_NAND0>, <&ccu CLK_NAND0> / clock-names "ahb","mod"
+ *      resets <&ccu RST_AHB1_NAND0> / reset-names "ahb"
+ *        —— A31 AHB gate 0x060 BIT(13)、mod 0x080 BIT(31)、reset 0x2c0 BIT(13)。
+ *      不写 pinctrl-0：主线 A31 dtsi 没有 nand 引脚组，那套 nand_pins_a /
+ *        nand_cs0~3 / nand_rb0~1 只存在于 2015 U-Boot patch，自造会重演
+ *        ★改动11 的 duplicate_label；U-Boot 启动时已把 PC 口配成 nand0。
+ *      不写 dmas / nand-ecc-*：均为 optional，且 OOB/ECC 三套数打架
+ *        （U-Boot 实测 448/avail 110、24bit@1024；本文件头 640、20bit；
+ *        老 OpenWrt 4.1 补丁 40bit@1K）。认盘轮不读数据，先不调。
+ *    分区：fixed-partitions，仅一个 partition@20000000（512M 起、64M、
+ *      read-only）。0~512M 整段不建节点，见末尾「冻结 + 冗余带」。
+ *    前置未验（编一次看，不预判、不提前补）：
+ *      CONFIG_MTD_NAND_SUNXI 是否默认编入；H27UBG8T2BTR-BC 是否需要补
+ *      nand_ids.c 表项；&ccu 与三个宏在所用内核树是否齐全。
+ *    验收：显式递本轮新编 dtb（照原链启动等于没改）；/proc/mtd 出表；
+ *      dmesg 无 "Bad block table written" / "Ignoring bad block marker"；
+ *      两笔 nand read 仍 Bytes read: OK；进完整 root@LEDE:/# 而非 root@(none):/#。
+ *
  *  编译与运行：
  *    1) 放到内核树 arch/arm/boot/dts/allwinner/sun6i-a31s-mars-a31s.dts
  *       （Linux 6.6+ DTS 按 vendor 分目录；6.1 及以前放 arch/arm/boot/dts/）
@@ -273,6 +304,22 @@
  */
 #include <dt-bindings/input/input.h>
 #include <dt-bindings/leds/common.h>
+
+/*
+ * ★改动16（认盘轮）新增四个头，只为 nfc 节点里的宏服务：
+ *   arm-gic.h                  -> GIC_SPI
+ *   irq.h                      -> IRQ_TYPE_LEVEL_HIGH
+ *   clock/sun6i-a31-ccu.h      -> CLK_AHB1_NAND0(31) / CLK_NAND0(77)
+ *   reset/sun6i-a31-ccu.h      -> RST_AHB1_NAND0(11)
+ * 说明：★改动14 当时删 irq.h 是因为 pmic@34 整段回退后全文再无宏引用；
+ *   本轮重新引入是确有 GIC_SPI / IRQ_TYPE_LEVEL_HIGH 要用，两处不矛盾。
+ * 三个宏名的取值来自主线 dt-bindings 头（U-Boot dts/upstream 同步件逐字核对），
+ *   &ccu 标签来自上游 sun6i-a31s.dtsi（2016 年已切新 CCU binding）。
+ */
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/clock/sun6i-a31-ccu.h>
+#include <dt-bindings/reset/sun6i-a31-ccu.h>
 
 / {
     /*
@@ -589,15 +636,36 @@
  *  以下硬件，本阶段【故意不写】，留档说明原因，免得以后又有人加回来
  * ============================================================
  *
- *  【nand / nandc 控制器 + 分区表】—— 本阶段一行都不写
- *     NAND 里是完整可用的安卓，备份已在电脑上。主线 sunxi-nand 驱动
- *     【极性敏感】，一旦挂上扫描可能触发擦写/坏块表更新，直接毁原系统。
- *     参数已备齐（页8192/OOB640/块2MiB/ECC20bit@1024B/4片选/
- *     nand_p0=0x28010020 / nand_p1=0x00eeeeee），等 FEL 方案全绿后
- *     单独开 nand-part.dtsi 挂进来。分区照抄（★改动6 已校准）：
- *       bootloader 16M / env 16M / boot 16M / system 768M / misc 16M /
- *       recovery 32M / private 16M / databk 128M / data 2560M /
- *       cache 32M(★非512M) / UDISK 剩余(约 9714M)
+ *  【nand / nandc 控制器 + 分区表】—— ★改动16 起已写「认盘」最小节点
+ *     历史口径（FEL 阶段）是「一行都不写」，原因是主线 sunxi-nand 挂上扫描
+ *     可能触发擦写/坏块表更新，毁掉原安卓。这条风险现在有了更具体的实锤：
+ *     板上 0x0c600000 曾出现「首次写入不跳、首次物理断电冷启动读才跳」
+ *     的写/读 BBT 视图不一致，内核若在 attach 时把重建的 BBT 写回 NAND，
+ *     下次冷启动就会复现 initrd 错位（Initramfs unpacking failed）。
+ *     故本轮只补描述、不写 NAND：控制器节点 + 一个 read-only 探测分区，
+ *     仅用来让 /proc/mtd 出表；不读数据、不建可写分区、不擦不写。
+ *
+ *     【冻结 + 冗余带，用户拍板 512 MiB】0x00000000 ~ 0x20000000 不建任何
+ *     MTD 分区节点，连设备号都不给，物理上远离 U-Boot 区：
+ *       boot0 多份备份落在 0/1/2/4M（U-Boot sunxi_nand_spl.c boot_offsets）
+ *       固化 env 主备在 0xc00000 / 0xe00000（saveenv 回显）
+ *       安卓 fex 的 bootloader + env 是 0~16M / 16~32M
+ *       FIT 槽 0x2000000(32M) / cpio 槽 0x4000000 起 / 首次擦除上界 0x14000000
+ *       / 旧数据标记片起点 0x17a00000 —— 全部被冗余带包住，不需逐个避让
+ *     0x20000000 = 512M 是 2MiB 擦除块的整倍数（256 块），余量 480 MiB。
+ *
+ *     【不照抄安卓 11 区】bootloader 16M / env 16M / boot 16M /
+ *       system 768M / misc 16M / recovery 32M / private 16M / databk 128M /
+ *       data 2560M / cache 32M(★非512M) / UDISK 剩余(约 9714M) —— 这套
+ *     只作历史留档。原安卓 4.4 数据未删未格式化，那片是全志私有 OOB 标记，
+ *     一擦就出事；最终固件布局留到「刷写」轮按当时稳定 BBT 视图重新选址。
+ *     512M 只是认盘轮的临时落点，不是定案。
+ *
+ *     【BBT 视图会变，别拿当前 nand bad 表挑「干净区」】
+ *       0x0c600000 从「表中没有」到「稳定有」就是实例，且 marker 的写入
+ *       时刻与责任方经核实不可确证（无 markbad / 无 scrub / 无 OOB 解析记录）。
+ *       首次物理断电冷启动只是「写/读视图不一致」的首次观察分界，
+ *       不是已确证的 marker 写入触发点。
  *
  *  【mmc0 / SD 卡槽】—— ★改动7：卡槽硬件在，但无卡，本阶段仍不声明
  *     日志 "mmc 0 cmd 8 timeout" = 无卡响应；fex sdc_used=1 + PA4 CD 脚。
@@ -689,3 +757,56 @@
  *   （PHYID 0x02430C54 / BMCR 3100 / BMSR 786D / reg16 0000）
  *   与本轮 fdt hash 一起记，别和 r8359 / 回退轮混用。
  */
+
+/* ============================================================
+ *  ★改动16（认盘轮，本轮唯一改动）—— NAND 控制器 + 只读探测分区
+ *
+ *  为什么挂在根 '/' 下而不是 &soc：
+ *    主线 sun6i-a31.dtsi 里没有 nfc 节点、也没有 nand 引脚组，用 &soc
+ *    还要赌上游 label 与节点路径；根下的直接子节点同样由 of_platform
+ *    建 platform_device（本文件 reg_vcc3v3 就是这么挂的），reg 用绝对
+ *    物理地址，效果等价且少一个依赖。
+ *
+ *  本轮只让内核「看见」NAND，不读数据、不写 NAND：
+ *    分区全 read-only，0~512 MiB 不建任何 MTD 设备；不擦、不写、不建
+ *    可写分区。理由见文件头 ★改动16 与末尾「冻结 + 冗余带」。
+ * ============================================================ */
+/ {
+    nfc: nand@1c03000 {
+        compatible = "allwinner,sun4i-a10-nand";
+        reg = <0x01c03000 0x1000>;
+        interrupts = <GIC_SPI 70 IRQ_TYPE_LEVEL_HIGH>;
+        clocks = <&ccu CLK_AHB1_NAND0>, <&ccu CLK_NAND0>;
+        clock-names = "ahb", "mod";
+        resets = <&ccu RST_AHB1_NAND0>;
+        reset-names = "ahb";
+        #address-cells = <1>;
+        #size-cells = <0>;
+        status = "okay";
+
+        /* 四片选里的 CS0；rb0 对应 PC6。认盘轮不读数据，不写 ECC 参数 */
+        nand@0 {
+            reg = <0>;
+            allwinner,rb = <0>;
+
+            partitions {
+                compatible = "fixed-partitions";
+                #address-cells = <1>;
+                #size-cells = <1>;
+
+                /*
+                 * 512 MiB 起、64 MiB，只读探测区。
+                 * 0x00000000~0x20000000 整段无分区节点 —— 冻结 + 冗余带，
+                 * 物理上远离 boot0 / proper / env / 两笔裸文件区。
+                 * 512M 是 2MiB 擦除块的 256 倍整倍数。
+                 * 此偏移只是认盘临时落点，不是最终固件布局。
+                 */
+                partition@20000000 {
+                    label = "nand-recce";
+                    reg = <0x20000000 0x04000000>;
+                    read-only;
+                };
+            };
+        };
+    };
+};
