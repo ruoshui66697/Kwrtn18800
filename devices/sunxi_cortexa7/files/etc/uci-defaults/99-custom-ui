@@ -1,5 +1,12 @@
 #!/bin/sh
 uci set luci.main.mediaurlbase='/luci-static/vantage'
 uci commit luci
+
+# 敲 IP 进的首页
 sed -i 's#URL=/cgi-bin/luci#URL=/cgi-bin/luci/admin/status/dashboard#' /www/index.html
+
+# 登录落地页 + 「首页」按钮：与板上验证同款，只动 controller
+grep -rl 'overview' /usr/lib/lua/luci/controller /usr/share/ucode/luci/controller 2>/dev/null | xargs -r sed -i 's/overview/dashboard/g'
+
+rm -rf /tmp/luci-* /tmp/ucode* 2>/dev/null
 exit 0
