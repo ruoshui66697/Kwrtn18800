@@ -12,8 +12,8 @@ jobs:
         with:
           ref: nand-a31s
 
-      # 不装任何系统包：runner 自带 flex / bison / gcc，Linux 源码自带 scripts/dtc。
-      # 上一版 apt 取 security.ubuntu.com 的 deb 网络抖动失败，整步换成现编 dtc。
+      # 不装任何系统包：runner 自带 gcc / flex / bison，Linux 源码自带 scripts/dtc。
+      # 按内核 scripts/dtc/Makefile 的官方编法：-DNO_YAML、不编 yamltree.c，零外部库。
       - name: Prepare kernel dts / bindings / dtc source
         run: |
           command -v gcc  >/dev/null || { echo "runner 缺 gcc";   exit 1; }
@@ -33,9 +33,9 @@ jobs:
           cd /tmp/linux/scripts/dtc
           bison -d -o dtc-parser.tab.c dtc-parser.y
           flex  -o dtc-lexer.tab.c  dtc-lexer.l
-          gcc -O2 -I. -Ilibfdt -w -o /tmp/dtc \
+          gcc -O2 -I. -Ilibfdt -w -DNO_YAML -o /tmp/dtc \
             dtc.c flattree.c fstree.c data.c livetree.c srcpos.c \
-            treesource.c checks.c util.c yamltree.c \
+            treesource.c checks.c util.c \
             dtc-parser.tab.c dtc-lexer.tab.c \
             libfdt/*.c
           /tmp/dtc --version
