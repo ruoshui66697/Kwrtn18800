@@ -1,9 +1,14 @@
 /*
- * sun6i-a31s-mars-a31s.dts
+ * sun6i-a31s-sina31s.dts
+ *   （仓库实际文件名 = devices/sunxi_cortexa7/dts/sun6i-a31s-sina31s.dts；
+ *    旧注释把【文件名】写成 mars-a31s 是错的，extract-dtb.yml 与 diy.sh
+ *    都按 sina31s 编/拷；下面 model / compatible 里的 mars-a31s 是板级
+ *    标识字符串，不是文件名，保留不动）
  *
  * 目标设备：MARS A31s 电视盒子（inphic-i9 公版方案）
  *           Allwinner A31s (sun6i-a31s, quad Cortex-A7) + 1GB DDR3
- *           + 16GB NAND (4x H27UBG8T2B, 双通道/4 片选)
+ *           + 16GB NAND (Intel/IMFT 29F16B08CCMF2：单封装 2 CE / 2 die，
+ *             每 die 8 GiB；旧注释「4x H27UBG8T2B / 双通道 / 4 片选」已订正)
  * 移植目标：OpenWrt / Lean LEDE，主线内核 6.x
  *
  * ============================================================
@@ -26,8 +31,21 @@
  *                                    dcdc4 1240 / dcdc5 1500 / aldo2 1800 / aldo3 3000
  *                ★改动14：本文件【不】声明 AXP221 节点，内核不建模任何 PMIC 轨；
  *                          这与「PMIC 硬件存在」不矛盾，U-Boot 按 script.bin 配好后原样保持。
- *    NAND      : H27UBG8T2B x8 MLC，页 8192+640 / 块 2MiB / ECC 20bit@1024B
- *                NAND ID = 4b248889（日志实测），chip_cnt=4
+ *    NAND      : 29F16B08CCMF2（拆盖丝印实锤），Intel/IMFT 20nm MLC，
+ *                单封装 16 GB / 2 CE / 2 die，每 die 8 GiB —— 不是 4 颗 Hynix
+ *                READID = 89 88 24 4b a9 84（6 字节，fit4/fit5 实测；
+ *                  旧安卓日志只打 4 字节 4b248889，是不完整片段，非另一颗芯片）
+ *                ONFI 参数页可读但 CRC 不被内核采信；997 调试补丁 dump 的
+ *                  geom 字段把 OOB 744 B 从推断升为板上实测：
+ *                  page 8192 / spare 744 / 256 pages per block /
+ *                  4096 blocks per LUN / 1 LUN per CE / 2 bits per cell (MLC)
+ *                nand_ids.c 表项（diy.sh 的 998 补丁）：SZ_8K / SZ_2M /
+ *                  NAND_NEED_SCRAMBLING / id_len 6 / OOB 744 / ECC 40@1K，
+ *                  显示名保留 "8G" 是因为 chipsize 按 CS0 单 die 8 GiB 填
+ *                ECC 口径别混：40@1K 是表项声明值，不是板上坐实值；
+ *                  U-Boot 侧实测 strength 24 / step 1024、OOB 448(avail 110)；
+ *                  内核侧 ONFI raw spare 744；dtb 不写 nand-ecc-*，
+ *                  两边 ECC 视角仍待对照（台账第 5/10 节）
  *                nand_p0=0x28010020  nand_p1=0x00eeeeee（fex [nand0_para]）
  *    PHY       : ★改动15 校正 —— 板上真 PHY 是 IC+ IP101A / IP101G（10/100 MII），
  *                硬件 ID 0x02430C54。U-Boot "mii read 1 2 / 1 3" = 0243 / 0C54，
@@ -56,7 +74,11 @@
  *                （PA4），与本 .fex 完全一致。本文件仍【不声明】（FEL 阶段不需要）。
  *    HDMI      : GM7121 外接编码器，主线无驱动，本文件【不声明】disp/tv/hdmi
  *                （官方 sina31s 是 SoC 内置 HDMI，与本机不同，不可照抄 &hdmi）
- *    启动方式  : FEL 推内存 + initramfs，内核自带 rootfs，【不碰 NAND】
+ *    启动方式  : 当前板上链路 = U-Boot 提示符 → 网口 TFTP fit5.bin 到
+ *                0x42000000 + U 盘 FAT dtb 到 0x45000000 → bootm 进 Kwrt 内核；
+ *                内核已认盘（/proc/mtd 出 nand-recce），NAND 只读不写。
+ *                旧注释「FEL 推内存 + initramfs，不碰 NAND」是早期设计留档，
+ *                不是当前状态；不 saveenv / 不敲 boot / 不拔 U 盘。
  *
  *  分区表（fex [partition] 与 /proc/partitions 双重验证，11/11 全对，单位 MB）：
  *    nanda=bootloader 16  nandb=env 16   nandc=boot 16   nandd=system 768
@@ -65,6 +87,8 @@
  *    nandj=cache 32       ★改动6: 原写 512 —— fex 写 1048576 扇区(512M)，
  *                         但 U-Boot fastboot 实读 0x2000000 = 32MB，以实读为准
  *    nandk=UDISK 剩余(约 9714)
+ *    ★ 以上是安卓 fex 的【逻辑分区】（MB），不是物理 die/CE 视图；
+ *      物理是单封装 2 die × 8 GiB = 16 GiB，由 CS0/CS1 两个片选各管一颗。
  *    ★ 没有任何单个分区是 16G，旧版把 system 写 400M/1568M/16G 全是错的
  *
  *  MAC 地址：
@@ -214,7 +238,7 @@
  *        —— 主线 binding 无 sun6i-a31 专属项；2015 年 U-Boot 给 A31 补
  *           nfc 节点用的是 "allwinner,sunxi-nand"，Hans de Goede review
  *           逐字纠正为 "allwinner,sun4i-a10-nand"，A31 NFC 本就是 sun4i 系。
- *           备选 allwinner,sun8i-a23-nand-controller（编一次看 probe 再定）。
+ *           已上板验：probe 成功、/proc/mtd 出 nand-recce，无需换 A23 compatible。
  *      reg <0x01c03000 0x1000> / interrupts <GIC_SPI 70 IRQ_TYPE_LEVEL_HIGH>
  *        —— 中断号取自 2015 A31 patch 的 nfc 节点，主线 A23 binding 示例同 70；
  *           A31 的 spi0~3 是 65~68，70 紧随其后。probe 静默失败与「DTS 写错」
@@ -225,23 +249,84 @@
  *      不写 pinctrl-0：主线 A31 dtsi 没有 nand 引脚组，那套 nand_pins_a /
  *        nand_cs0~3 / nand_rb0~1 只存在于 2015 U-Boot patch，自造会重演
  *        ★改动11 的 duplicate_label；U-Boot 启动时已把 PC 口配成 nand0。
- *      不写 dmas / nand-ecc-*：均为 optional，且 OOB/ECC 三套数打架
- *        （U-Boot 实测 448/avail 110、24bit@1024；本文件头 640、20bit；
- *        老 OpenWrt 4.1 补丁 40bit@1K）。认盘轮不读数据，先不调。
+ *      不写 dmas / nand-ecc-*：均为 optional，且 OOB/ECC 各套数还没对齐
+ *        （U-Boot 实测 448/avail 110、24bit@1024；内核 ONFI raw spare 744、
+ *        nand_ids.c 表项 40bit@1K；老 OpenWrt 4.1 补丁 40bit@1K）。
+ *        旧注释写「本文件头 640、20bit」是错的，已按丝印版订正。
+ *        认盘轮不读数据，先不调；ECC 对照是独立一条线，别在这刀里动。
  *    分区：fixed-partitions，仅一个 partition@20000000（512M 起、64M、
  *      read-only）。0~512M 整段不建节点，见末尾「冻结 + 冗余带」。
- *    前置未验（编一次看，不预判、不提前补）：
- *      CONFIG_MTD_NAND_SUNXI 是否默认编入；H27UBG8T2BTR-BC 是否需要补
- *      nand_ids.c 表项；&ccu 与三个宏在所用内核树是否齐全。
+ *    前置项已由 diy.sh「拆件 / 查丝印」版落地，不再是「未验」：
+ *      CONFIG_MTD_NAND_SUNXI=y 已写进 target/linux/sunxi/config-6.12；
+ *      998-intel-29f16b08ccmf2-nand-ids.patch 已按 6 字节 READID 补表项
+ *      （几何 SZ_8K / SZ_2M / 744 / 40@1K 一字未动，只把显示名改成板上丝印）；
+ *      &ccu 与 CLK_AHB1_NAND0 / CLK_NAND0 / RST_AHB1_NAND0 上板编译通过。
+ *      ★改动17 只把 nand@0 的 reg / allwinner,rb 扩成双 CS 数组，不碰以上任何一项。
  *    验收：显式递本轮新编 dtb（照原链启动等于没改）；/proc/mtd 出表；
  *      dmesg 无 "Bad block table written" / "Ignoring bad block marker"；
  *      两笔 nand read 仍 Bytes read: OK；进完整 root@LEDE:/# 而非 root@(none):/#。
  *
+ *  ★改动17（本轮唯一改动）—— 单节点 reg = <0 1>，内核与 U-Boot 同认 16 GiB
+ *    【结论】不是补 nand@1 子节点，而是把 nand@0 的
+ *      reg = <0 1> / allwinner,rb = <0 1> 写成双 CS 数组。用户点出的
+ *      「U-Boot 好像是 <0 1>」是对的，上一版给的两个子节点写法已撤回。
+ *
+ *    【证据链（源码级，非板上实测）】
+ *      1) sunxi 驱动按 reg 数组逐项填 chip->sels[i].cs，nsels = 数组长度，
+ *         再 ret = nand_scan_ident(mtd, nsels, NULL)（U-Boot 2026-04
+ *         clean sunxi_nand_chip_init() patch 逐字）；Linux 侧同构：
+ *         「nsels: number of CS lines required by the NAND chip」+
+ *         sels[] __counted_by(nsels)，sunxi_nand_chips_init() 每个 DT
+ *         child 注册一个 MTD（linux-mtd 2026-11 patch 逐字）。
+ *         nsels 就是 nand_scan_ident 的 maxchips，多 CS 合成【一个】nand_chip。
+ *      2) MTD maintainer Boris Brezillon，linux-mtd 2016-02-23 逐字：
+ *         「The only case where you'll need to specify numchips > 1 is
+ *          when you have a NAND chip stacking several dies, each of them
+ *          accessible with its own CS line」，并给出 sunxi DT 示例
+ *          nand@0 { reg = <0 2>; allwinner,rb = <0 2>; }（CS0+CS2 属同一颗
+ *          芯片的两个 die）；两颗【独立】芯片才实例化两个 nand_chip、
+ *          写两个 DT child。Sascha Hauer 当场确认「多 CS 只用于多 die 单芯片」。
+ *      3) binding：allwinner,sun4i-a10-nand.yaml 的 allwinner,rb 是
+ *         uint32-array（minItems 1 / maxItems 2，每项 0 或 1）；nfc 下
+ *         #address-cells = 1 / #size-cells = 0，reg 每个 cell 编码一个 CS。
+ *         所以 <0 1> 是合法的两元素数组，不是「地址 0 长度 1」。
+ *      4) 板上：29F16B08CCMF2 = 单封装 2 CE / 2 die，每 die 8 GiB，
+ *         正命中第 2 条的「多 die 单芯片」情形；U-Boot 枚举【单一】
+ *         16384 MiB、第二 die 是 +0x200000000 精确镜像（台账 A2），
+ *         按第 1 条语义反推 U-Boot 那份 dtb 的 nand@0 就是 <0 1> 这类数组
+ *         （板上没直接 dump U-Boot dtb，此句属源码逻辑推断，不盖章）。
+ *
+ *    【为什么撤回上一版】nand@0 + nand@1 两个子节点 = 把单封装双 die
+ *      误当成两颗独立芯片，内核会出 mtd0/mtd1 各 8 GiB、地址各自从 0 起，
+ *      与 U-Boot 单一 16 GiB 连续设备不同构，校验两边数据还得换算偏移。
+ *      本版改成单节点后：内核 mtd0 应为单一 16 GiB 连续，U-Boot 的
+ *      +0x200000000 直接对应内核 mtd0 同偏移，两边数据可直接按同一偏移比。
+ *
+ *    【落笔】只改 nand@0 两行属性、删掉上一版误加的 nand@1 子节点；
+ *      partitions / partition@20000000 / ECC / pinctrl-0 / bootargs 全不动。
+ *      CS1/RB1 = PC3/PC7 沿用 U-Boot 启动时配好的 nand0 功能（linux-sunxi
+ *      2022-10 Samuel Holland：硬件 CS/RB 用 pinctrl function 2、
+ *      pinctrl-names 必须是 default）；自造组会重演 ★改动11 duplicate_label。
+ *
+ *    【上板判据（只认回显）】dmesg 报单一 16384 MiB / 16 GiB 设备（不是
+ *      两行 8192 MiB）；/proc/mtd 单行、size = 0x400000000、erasesize
+ *      0x200000，nand-recce 仍在；U-Boot mtd list 16384 MiB 对齐；
+ *      无新增 ECC / uncorrectable。
+ *    【诚实口径】该写法在 Linux 6.12 + 本板的实际行为尚未上板验过，
+ *      属源码级推断。若 CS1 没探到（例如 U-Boot 没把 PC3/PC7 配成 nand0），
+ *      原样贴 dmesg 再定，不要自行加 pinctrl-0 / 改驱动 / 改 nand_ids.c。
+ *
+ *    本轮同样只动本 DTS 一个文件：diy.sh / workflow / .config / 四个散件 /
+ *      U 盘 / saveenv / bootcmd / boot 全不动；dtb 需重产后显式递新 dtb 启动。
+ *
  *  编译与运行：
- *    1) 放到内核树 arch/arm/boot/dts/allwinner/sun6i-a31s-mars-a31s.dts
- *       （Linux 6.6+ DTS 按 vendor 分目录；6.1 及以前放 arch/arm/boot/dts/）
+ *    1) 本文件实际路径 = devices/sunxi_cortexa7/dts/sun6i-a31s-sina31s.dts
+ *       diy.sh 把它 cp 进 target/linux/sunxi/dts/ 供整包编译；
+ *       extract-dtb.yml 把它 cp 进 v6.12 树 arch/arm/boot/dts/allwinner/
+ *       后 cpp + 内核自带 dtc 单出 dtb。旧注释的 mars-a31s 文件名是错的。
  *    2) OpenWrt 侧 target/linux/sunxi/image/cortexa7.mk 加 Device 块，SOC 填 sun6i-a31s
  *    3) .config 必须勾 CONFIG_TARGET_ROOTFS_CPIOGZ=y，否则推内存没有 rootfs
+ *       （旧 FEL 设计留档；当前单出 dtb 走 extract-dtb.yml，不依赖此条）
  *    4) 产物: openwrt-sunxi-cortexa7-*-initramfs-kernel.bin
  *       sunxi-fel write 0x43000000 <上面的bin> && sunxi-fel bootz 0x43000000
  *       地址 0x43000000 取自本机 U-Boot 日志 "fatload nand 0 43000000 script.bin"
@@ -255,6 +340,10 @@
  *    x 曾写 &mmc0 { status="okay"; non-removable } -> 无卡，内核 panic
  *    x 曾写 root=/dev/mmcblk0p2 -> initramfs 下根本没有这个设备节点
  *    x 曾抄 400M/1568M/16G 的 NAND 分区表 -> 本机实为 768M/2560M，照写会覆盖数据
+ *    x NAND 料号曾写 4x H27UBG8T2B / 双通道 / 4 片选 / 页 8192+640 /
+ *      ECC 20bit@1K / ID 4b248889 / chip_cnt=4 —— 全是按早期 fex 猜的，
+ *      拆盖丝印 + READID 6 字节 + ONFI geom 实锤后统一订正为
+ *      29F16B08CCMF2 / 2 CE / 2 die / spare 744 / 表项 40@1K（见 ★改动17）
  *    x uart0 曾写 PH0/PH1 -> 实为 PH20/PH21，照抄会导致内核起来串口全黑
  *    x LED 曾写 PH2（纯猜）-> ★改动4 实为 PH09（U-Boot 翻转实测）
  *    x GMAC 组名曾写 gmac_pins_mii（猜）-> ★改动8 官方实为 gmac_mii_pins
@@ -759,7 +848,9 @@
  */
 
 /* ============================================================
- *  ★改动16（认盘轮，本轮唯一改动）—— NAND 控制器 + 只读探测分区
+ *  ★改动16（认盘轮基线）—— NAND 控制器 + 只读探测分区
+ *  ★改动17 在此基线上只把 nand@0 的 reg / allwinner,rb 改成 <0 1> 双 CS 数组，
+ *    其余一字不动
  *
  *  为什么挂在根 '/' 下而不是 &soc：
  *    主线 sun6i-a31.dtsi 里没有 nfc 节点、也没有 nand 引脚组，用 &soc
@@ -784,10 +875,19 @@
         #size-cells = <0>;
         status = "okay";
 
-        /* 四片选里的 CS0；rb0 对应 PC6。认盘轮不读数据，不写 ECC 参数 */
+        /*
+         * ★改动17：单封装 2 CE / 2 die 归【同一个】nand_chip 管 ——
+         *   reg = <0 1> 是 CS0+CS1 两个片选的数组，allwinner,rb = <0 1>
+         *   是对应的 RB0(PC6)+RB1(PC7)；不是两个子节点，也不是两颗独立芯片。
+         *   旧注释「四片选里的 CS0」是按 4 颗 H27UBG8T2B 写的，已按拆盖丝印
+         *   29F16B08CCMF2（2 CE）订正。认盘轮不读数据、不写 ECC 参数。
+         *   驱动把 nsels(=2) 当 nand_scan_ident 的 maxchips → 单一 16 GiB MTD，
+         *   第二 die 在 +0x200000000，与 U-Boot 地址空间同构，校验不用换算。
+         *   证据链与诚实口径见文件头 ★改动17。
+         */
         nand@0 {
-            reg = <0>;
-            allwinner,rb = <0>;
+            reg = <0 1>;
+            allwinner,rb = <0 1>;
 
             partitions {
                 compatible = "fixed-partitions";
@@ -808,5 +908,6 @@
                 };
             };
         };
+
     };
 };
