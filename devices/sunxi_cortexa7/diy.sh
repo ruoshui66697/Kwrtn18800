@@ -15,6 +15,19 @@ IMG_MK=target/linux/sunxi/image/cortex-a7.mk
 
 # 设备名最后一段必须是 sina31s：OpenWrt 用「SoC 名 + 设备名最后一段」
 # 拼出 DTS 文件名，正好得到 sun6i-a31s-sina31s.dtb，无需另放 DTS 文件
+#
+# ★拆件轮（2026-12-01）：额外导出独立 kernel.bin / rootfs.bin 散件。
+#   - 写法照抄 OpenWrt 主线 ath79 的 IMAGES += kernel.bin rootfs.bin
+#     + IMAGE/kernel.bin := append-kernel + IMAGE/rootfs.bin := append-rootfs，
+#     经 include/image.mk 的 Device/Build/image 与 include/image-commands.mk
+#     的 append-kernel / append-rootfs 实证可用。
+#   - 默认 Device/Default 是 IMAGES := sdcard.img.gz，用 += 追加不覆盖原镜像。
+#   - 产物名带 -infik_sina31s-，落在 CI 上传规则 *infik_sina31s* 内。
+#   - 这一版只「导出当前默认 squashfs rootfs」，不改任何 config、不改
+#     bootargs、不提前定根形态（UBI/UBIFS 二选一留到挂根轮）。
+#   - 「可写层」是运行时 overlay，不是编译期产物，本轮不产。
+#   - 独立 dtb 沿用 U 盘那张 24471 字节 sun6i-a31s-sina31s.dtb，
+#     本轮 DTS 功能行未动、dtb 不重产、U 盘不插拔。
 if ! grep -q 'define Device/infik_sina31s' "$IMG_MK"; then
 cat >> "$IMG_MK" <<'EOF'
 
@@ -27,6 +40,10 @@ define Device/infik_sina31s
 	kmod-usb-core kmod-usb-ohci kmod-usb-ehci kmod-usb-storage \
 	kmod-scsi-core kmod-fs-ext4 kmod-fs-vfat \
 	kmod-nls-base kmod-nls-cp437 kmod-nls-iso8859-1
+  # 拆件轮：独立 kernel / rootfs 散件（不写 NAND、不改根形态）
+  IMAGES += kernel.bin rootfs.bin
+  IMAGE/kernel.bin := append-kernel
+  IMAGE/rootfs.bin := append-rootfs
 endef
 TARGET_DEVICES += infik_sina31s
 EOF
@@ -63,7 +80,7 @@ cp -f devices/sunxi_cortexa7/patches/999/999-stmmac-phylink-prepare-resume.patch
 touch "$IMG_MK" target/linux/sunxi/Makefile
 
 # ---------------------------------------------------------------
-# 认盘轮：把 sunxi NAND 控制器驱动编进内核（=y，不是模块）
+# 把 sunxi NAND 控制器驱动编进内核（=y，不是模块）——认盘轮已验，保留
 #
 # 为什么写在这里，而不是 devices/sunxi_cortexa7/.config：
 #   顶层 .config 只认 CONFIG_PACKAGE_* / CONFIG_TARGET_* 这类 OpenWrt 符号；
@@ -88,31 +105,40 @@ EOF
 fi
 touch "$KCFG"
 
-# CI 日志早验：这一步几秒就跑完，不用等两小时才发现没生效
 echo "=== sunxi NAND kernel config ==="
 grep -E '^CONFIG_MTD_(RAW_NAND|NAND_ECC|NAND_SUNXI)=' "$KCFG"
 
 # ---------------------------------------------------------------
-# 认盘轮第二步：给内核补 H27UBG8T2BTR-BC 的 full-ID 表项
+# 按板上实测 ID 补 Intel/IMFT 20nm full-ID 表项 —— 保留，几何一字不动
 #
-# 板上实测：sunxi_nand 已 probe，但 nand_detect() 走 ONFI/JEDEC
-# 参数页 CRC 全挂 -> "No NAND device found" -> /proc/mtd 空表。
-# 这颗 Hynix 老 MLC 不是 ONFI/JEDEC 芯片，历史上就会「偶然回 ONFI
-# 字样但参数页 CRC 不过」（2012 linux-mtd / 2016 LKML 同一颗芯片、
-# 同一个 1c03000.nand 控制器）。主线 6.12 的 nand_ids.c 只有
-# H27UCG8T2ATR / ETR，没有 UBG8T2B 系列。
-# 补 full-ID 表项后 nand_detect() 直接 goto ident_done，绕开参数页。
+# 板上实测链路（fit4/fit5）：
+#   READID = 89 88 24 4b a9 84（len=6）；ONFI 参数页读得到但 CRC 不被
+#   内核采信；997 调试补丁 dump 出的 geom 字段已把 OOB 744 B 从推断
+#   升级为板上实测（page 8192 / spare 744 / 256 pages per block /
+#   4096 blocks per LUN / 1 LUN per CE / 2 bits per cell = MLC）。
+#   主板拆盖丝印 = 29F16B08CCMF2（16 GB / 2 CE / 2 die，每 die 8 GiB）。
+#   DTS 只声明 CS0 一个片选，内核只认到 8192 MiB，与日志一致。
+#
+# 本版唯一改动：表项显示名从我们当初写进去的 JS29F64G08ACMF3 改成
+#   板上丝印 29F16B08CCMF2，并同步改补丁文件名。几何（SZ_8K / SZ_2M /
+#   NAND_NEED_SCRAMBLING / id_len 6 / OOB 744 / ECC 40@1K）一字未动——
+#   改的只是内核打印的那行字符串，不影响驱动行为、不影响容量计算。
+#   显示名保留 "8G" 是因为表项 chipsize 字段就是 8 GiB（CS0 一颗 die），
+#   与 dmesg 的 8192 MiB 对齐；整颗 16G 由第二片选负责，本轮不补。
 #
 # 为什么写进内核补丁目录：diy.sh 跑在 OpenWrt 源码树里时，内核源码
 # 还没解压；target/linux/sunxi/patches-6.12/ 下的 .patch 会在 make
-# 的 Kernel/Prepare 阶段自动打到内核源码（上面 999-stmmac 那个
-# patch 走的就是同一条路，devices/common/diy.sh 往 pending-6.12
-# 下 wget 补丁也是同一套机制）。
+# 的 Kernel/Prepare 阶段自动打到内核源码（999-stmmac 那个 patch
+# 走的就是同一条路）。
 # ---------------------------------------------------------------
-OLDKPATCH=target/linux/sunxi/patches-6.12/998-hynix-h27ubg8t2btr-nand-ids.patch
-rm -f "$OLDKPATCH"
-KPATCH=target/linux/sunxi/patches-6.12/998-intel-js29f64g08acmf3-nand-ids.patch
-mkdir -p "$(dirname "$KPATCH")"
+PDIR=target/linux/sunxi/patches-6.12
+# 清掉所有历史补丁名，避免 CI 复用缓存时 quilt 重复/打到旧表项
+rm -f "$PDIR/998-hynix-h27ubg8t2btr-nand-ids.patch" \
+      "$PDIR/998-intel-js29f64g08acmf3-nand-ids.patch" \
+      "$PDIR/997-a31s-nand-detect-dbg.patch"
+
+KPATCH="$PDIR/998-intel-29f16b08ccmf2-nand-ids.patch"
+mkdir -p "$PDIR"
 cat > "$KPATCH" <<'PATCH_EOF'
 diff --git a/drivers/mtd/nand/raw/nand_ids.c b/drivers/mtd/nand/raw/nand_ids.c
 --- a/drivers/mtd/nand/raw/nand_ids.c
@@ -121,8 +147,8 @@ diff --git a/drivers/mtd/nand/raw/nand_ids.c b/drivers/mtd/nand/raw/nand_ids.c
   * extended chip ID.
   */
  struct nand_flash_dev nand_flash_ids[] = {
-+	/* A31s board: Intel 20nm 64Gb MLC, READID 89 88 24 4b a9 84 */
-+	{"Intel JS29F64G08ACMF3 8G 3.3V 8-bit",
++	/* A31s board: Intel 20nm MLC, READID 89 88 24 4b a9 84 */
++	{"Intel 29F16B08CCMF2 8G 3.3V 8-bit",
 +		{ .id = {0x89, 0x88, 0x24, 0x4b, 0xa9, 0x84} },
 +		  SZ_8K, SZ_8K, SZ_2M, NAND_NEED_SCRAMBLING, 6, 744,
 +		  NAND_ECC_INFO(40, SZ_1K), },
@@ -132,36 +158,30 @@ diff --git a/drivers/mtd/nand/raw/nand_ids.c b/drivers/mtd/nand/raw/nand_ids.c
  	 * listed by full ID. We list them first so that we can easily identify
 PATCH_EOF
 
-echo "=== sunxi NAND ids patch ==="
+echo "=== sunxi NAND ids patch (丝印料号) ==="
 ls -l "$KPATCH"
 grep -c '0x89, 0x88, 0x24' "$KPATCH" || true
 
-KPATCH2=target/linux/sunxi/patches-6.12/997-a31s-nand-detect-dbg.patch
-mkdir -p "$(dirname "$KPATCH2")"
-cat > "$KPATCH2" <<'PATCH2_EOF'
-diff --git a/drivers/mtd/nand/raw/nand_base.c b/drivers/mtd/nand/raw/nand_base.c
---- a/drivers/mtd/nand/raw/nand_base.c
-+++ b/drivers/mtd/nand/raw/nand_base.c
-@@ -5307,6 +5307,16 @@
- 	}
- 
- 	chip->id.len = nand_id_len(id_data, ARRAY_SIZE(chip->id.data));
-+	pr_info("A31S_NAND_DBG: full ID = %*ph (len=%d)\n",
-+		(int)ARRAY_SIZE(chip->id.data), id_data, chip->id.len);
-+	{
-+		u8 onfi[256] = { 0 };
-+		int dbg_ret;
-+
-+		dbg_ret = nand_read_param_page_op(chip, 0, onfi, sizeof(onfi));
-+		pr_info("A31S_ONFI_RAW: ret=%d head=%*ph\n", dbg_ret, 16, onfi);
-+		pr_info("A31S_ONFI_RAW: geom=%*ph\n", 36, onfi + 80);
-+	}
- 
- 	/* Try to identify manufacturer */
- 	manufacturer_desc = nand_get_manufacturer_desc(maf_id);
-PATCH2_EOF
+echo "=== sunxi NAND debug patch removed ==="
+for p in 997-a31s-nand-detect-dbg.patch \
+         998-intel-js29f64g08acmf3-nand-ids.patch \
+         998-hynix-h27ubg8t2btr-nand-ids.patch; do
+  [ ! -e "$PDIR/$p" ] && echo "removed: $p"
+done
 
+# ---------------------------------------------------------------
+# 拆件轮早验：确认散件规则进了板型定义，不用等两小时才发现没生效
+# ---------------------------------------------------------------
+echo "=== split artifacts rule ==="
+grep -A2 'IMAGES += kernel.bin rootfs.bin' "$IMG_MK" || true
 
-echo "=== sunxi NAND detect dbg patch ==="
-ls -l "$KPATCH2"
-grep -c 'A31S_ONFI_RAW' "$KPATCH2" || true
+# ---------------------------------------------------------------
+# 本版「不做」清单（避免一次动多个变量）：
+#   - 不写 NAND、不 saveenv、不改 bootcmd、不加 nand-on-flash-bbt
+#   - DTS 功能行不动：仍是 nand@0 / CS0 / 512M 起 64MiB nand-recce
+#     → U 盘 dtb 不重产、不拔盘
+#   - 不补第二片选 nand@1（16G 视图留到挂根/刷写轮，先定双视图交集区）
+#   - 不加 UBI/UBIFS/squashfs+overlay 任何根形态 config，不改 bootargs
+#   - 撤掉 997 调试补丁后，dmesg 不再有 A31S_NAND_DBG / A31S_ONFI_RAW；
+#     认盘判据改看 device found / 8192 MiB / nand-recce 出表
+# ---------------------------------------------------------------
