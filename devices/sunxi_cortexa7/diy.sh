@@ -109,64 +109,59 @@ grep -E '^CONFIG_MTD_(RAW_NAND|NAND_ECC|NAND_SUNXI)=' "$KCFG"
 # patch 走的就是同一条路，devices/common/diy.sh 往 pending-6.12
 # 下 wget 补丁也是同一套机制）。
 # ---------------------------------------------------------------
-KPATCH=target/linux/sunxi/patches-6.12/998-hynix-h27ubg8t2btr-nand-ids.patch
+OLDKPATCH=target/linux/sunxi/patches-6.12/998-hynix-h27ubg8t2btr-nand-ids.patch
+rm -f "$OLDKPATCH"
+KPATCH=target/linux/sunxi/patches-6.12/998-intel-js29f64g08acmf3-nand-ids.patch
 mkdir -p "$(dirname "$KPATCH")"
 cat > "$KPATCH" <<'PATCH_EOF'
 diff --git a/drivers/mtd/nand/raw/nand_ids.c b/drivers/mtd/nand/raw/nand_ids.c
 --- a/drivers/mtd/nand/raw/nand_ids.c
 +++ b/drivers/mtd/nand/raw/nand_ids.c
-@@ -23,1 +23,15 @@
+@@ -21,6 +21,12 @@
+  * extended chip ID.
+  */
  struct nand_flash_dev nand_flash_ids[] = {
-+  /* Hynix 4GiB MLC, full-ID entries (H27UBG8T2BTR-BC on A31s) */
-+  {"H27UBG8T2BTR-BC 32G 3.3V 8-bit B-rev 640",
-+    { .id = {0xad, 0xd7, 0x94, 0xda, 0x74, 0xc3} },
-+      SZ_8K, SZ_4K, SZ_2M, NAND_NEED_SCRAMBLING, 6, 640,
-+      NAND_ECC_INFO(40, SZ_1K) },
-+  {"H27UBG8T2A 32G 3.3V 8-bit A-rev 448",
-+    { .id = {0xad, 0xd7, 0x94, 0x9a, 0x74, 0x42} },
-+      SZ_8K, SZ_4K, SZ_2M, 0, 6, 448,
-+      NAND_ECC_INFO(24, SZ_1K) },
-+  {"H27UBG8T2C 32G 3.3V 8-bit C-rev 640",
-+    { .id = {0xad, 0xd7, 0x94, 0x91, 0x60, 0x44} },
-+      SZ_8K, SZ_4K, SZ_2M, NAND_NEED_SCRAMBLING, 6, 640,
-+      NAND_ECC_INFO(40, SZ_1K) },
++	/* A31s board: Intel 20nm 64Gb MLC, READID 89 88 24 4b a9 84 */
++	{"Intel JS29F64G08ACMF3 8G 3.3V 8-bit",
++		{ .id = {0x89, 0x88, 0x24, 0x4b, 0xa9, 0x84} },
++		  SZ_8K, SZ_8K, SZ_2M, NAND_NEED_SCRAMBLING, 6, 744,
++		  NAND_ECC_INFO(40, SZ_1K), },
 +
+ 	/*
+ 	 * Some incompatible NAND chips share device ID's and so must be
+ 	 * listed by full ID. We list them first so that we can easily identify
 PATCH_EOF
 
-# CI 日志早验：这一步几秒就跑完，不用等两小时才发现补丁没生成
 echo "=== sunxi NAND ids patch ==="
 ls -l "$KPATCH"
-grep -c 'H27UBG8T2' "$KPATCH" || true
+grep -c '0x89, 0x88, 0x24' "$KPATCH" || true
 
-# ---------------------------------------------------------------
-# 认盘轮第三步：打印真实 full ID + 补丁存在性标记
-#
-# fit3 结论：998 三条 full-ID 表项已进内核，但启动日志仍报
-# "No NAND device found"，说明板上颗粒的 ID 不在这三条里。
-# 本补丁在 nand_detect() 两次 READID 成功、id_data[] 读满之后
-# 无条件打印 8 字节 ID 和固定 tag：
-#   - 看到 A31S_NAND_DBG 行 => 补丁确实进了内核（排除 prepare 跳过）
-#   - 该行里的 8 字节      => 板上真实 ID，用于下一轮精确补表
-# 位置在表项遍历 / ONFI / JEDEC 之前，成功失败都会打印。
-# 998 三条表项保留兜底：万一其中一条命中，直接进 ident_done。
-# ---------------------------------------------------------------
 KPATCH2=target/linux/sunxi/patches-6.12/997-a31s-nand-detect-dbg.patch
 mkdir -p "$(dirname "$KPATCH2")"
 cat > "$KPATCH2" <<'PATCH2_EOF'
 diff --git a/drivers/mtd/nand/raw/nand_base.c b/drivers/mtd/nand/raw/nand_base.c
 --- a/drivers/mtd/nand/raw/nand_base.c
 +++ b/drivers/mtd/nand/raw/nand_base.c
-@@ -5307,6 +5307,8 @@
+@@ -5307,6 +5307,16 @@
  	}
  
  	chip->id.len = nand_id_len(id_data, ARRAY_SIZE(chip->id.data));
 +	pr_info("A31S_NAND_DBG: full ID = %*ph (len=%d)\n",
 +		(int)ARRAY_SIZE(chip->id.data), id_data, chip->id.len);
++	{
++		u8 onfi[256] = { 0 };
++		int dbg_ret;
++
++		dbg_ret = nand_read_param_page_op(chip, 0, onfi, sizeof(onfi));
++		pr_info("A31S_ONFI_RAW: ret=%d head=%*ph\n", dbg_ret, 16, onfi);
++		pr_info("A31S_ONFI_RAW: geom=%*ph\n", 36, onfi + 80);
++	}
  
  	/* Try to identify manufacturer */
  	manufacturer_desc = nand_get_manufacturer_desc(maf_id);
 PATCH2_EOF
 
+
 echo "=== sunxi NAND detect dbg patch ==="
 ls -l "$KPATCH2"
-grep -c 'A31S_NAND_DBG' "$KPATCH2" || true
+grep -c 'A31S_ONFI_RAW' "$KPATCH2" || true
