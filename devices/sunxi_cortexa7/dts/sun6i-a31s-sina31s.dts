@@ -254,8 +254,10 @@
  *        nand_ids.c 表项 40bit@1K；老 OpenWrt 4.1 补丁 40bit@1K）。
  *        旧注释写「本文件头 640、20bit」是错的，已按丝印版订正。
  *        认盘轮不读数据，先不调；ECC 对照是独立一条线，别在这刀里动。
- *    分区：fixed-partitions，仅一个 partition@20000000（512M 起、64M、
- *      read-only）。0~512M 整段不建节点，见末尾「冻结 + 冗余带」。
+ *    分区：fixed-partitions，仅一个 read-only 探测分区。
+ *      ★改动16 原落点 partition@20000000（512M 起、64M）已由 ★改动18
+ *      挪到 FIT 槽 0x2000000 起、6 MiB；当时「0~512M 整段不建节点」的
+ *      口径也按 ★改动18 放宽为「不建可写节点」，见末尾「冻结 + 冗余带」。
  *    前置项已由 diy.sh「拆件 / 查丝印」版落地，不再是「未验」：
  *      CONFIG_MTD_NAND_SUNXI=y 已写进 target/linux/sunxi/config-6.12；
  *      998-intel-29f16b08ccmf2-nand-ids.patch 已按 6 字节 READID 补表项
@@ -303,7 +305,8 @@
  *      +0x200000000 直接对应内核 mtd0 同偏移，两边数据可直接按同一偏移比。
  *
  *    【落笔】只改 nand@0 两行属性、删掉上一版误加的 nand@1 子节点；
- *      partitions / partition@20000000 / ECC / pinctrl-0 / bootargs 全不动。
+ *      partitions / ECC / pinctrl-0 / bootargs 全不动（该刀时 partition
+ *      仍是 512M 落点；★改动18 才把它挪到 FIT 槽，属独立一刀）。
  *      CS1/RB1 = PC3/PC7 沿用 U-Boot 启动时配好的 nand0 功能（linux-sunxi
  *      2022-10 Samuel Holland：硬件 CS/RB 用 pinctrl function 2、
  *      pinctrl-names 必须是 default）；自造组会重演 ★改动11 duplicate_label。
@@ -319,6 +322,57 @@
  *    本轮同样只动本 DTS 一个文件：diy.sh / workflow / .config / 四个散件 /
  *      U 盘 / saveenv / bootcmd / boot 全不动；dtb 需重产后显式递新 dtb 启动。
  *
+ *  ★改动18（ECC 两边比对轮，本轮唯一改动）—— 只读探测分区挪到 FIT 槽
+ *    【为什么挪】★改动16 的 512M 落点 [0x20000000, +64M) 经 U-Boot
+ *      nand bad 实测整段被标坏（0x20000000~0x23e00000 连续 32 块），
+ *      mtd read 与 mtd read.raw 五个取样点全读出 8192×0xFF
+ *      （crc b4293435 = 全 FF 页的标准 CRC32），没有真实数据可比。
+ *      唯一验到真实数据的 0x0c600000（crc ea3a85e8）在分区外，
+ *      内核够不着 —— 两边可比集为空，必须先改条件再测。
+ *
+ *    【拍板口径】只读不算碰前 512M。§7（另一窗口口径）的物理目的
+ *      只有「不写」：零擦除、零写入、零 OOB 改动。内核认盘时建的是
+ *      chip 级内存 BBT，全片每个块首字节 OOB 早就被扫过，建不建分区
+ *      不改变这个事实。故「不让固件知道」放宽为「不建可写节点」：
+ *      仅允许一个 read-only 分区映射 0x2000000 起的一段，不建可写节点、
+ *      不加 on-flash-bbt、不写回 BBT，物理零改动。冻结区
+ *      0x0~0x1000000（boot0 三份 + proper + env 0xC00000/0xE00000）
+ *      仍不建任何节点。
+ *
+ *    【落点】FIT 槽 0x2000000（32 MiB）起、6 MiB 到 0x2600000，
+ *      刚好盖住已写入的 FIT image（0x2000000~0x2544000，5,521,408 B）。
+ *      选它的理由：nand bad 表里该区间无条目（孤立坏块在 16~24 MiB、
+ *      0x0c600000、0x17a00000 起），内容确定，且正是拔 U 盘自启那份固件。
+ *      排除 cpio 槽（跨 0x0c600000 坏块，需按 BBT 跳块才拼得回）、
+ *      0x0c600000（在 bad 表里，样本脏）、0x20000000 起（全 FF）。
+ *      0x2000000 = 32 MiB = 16×2 MiB、6 MiB = 3×2 MiB，起止均块对齐；
+ *      unit address 同步写成 partition@2000000，否则 dtc 报
+ *      unit_address_vs_reg。不要顺手保留原 64 MiB 尺寸。
+ *
+ *    【两边口径，写死】
+ *      内核 mtd0 的 offset 0 ≡ NAND 绝对 0x2000000（fixed-partitions 的
+ *      reg 就是相对整片起点的绝对偏移）；U-Boot 侧一律用绝对偏移。
+ *      两边都按普通 ECC 纠正读、线性不跳块：U-Boot 用 mtd read（不要
+ *      用 nand read，help 明写它 skipping bad blocks），内核用 dd 读
+ *      /dev/mtd0 字符设备。两侧都不用 raw：raw 会关掉 ECC，反而把
+ *      「ECC 解码后主数据是否一致」这个命题比歪。
+ *      选中的 6 MiB 不在 bad 表内，两边都不触发跳块 / pad。
+ *      比的是 8192 B 主数据的 crc32 + 前 64 字节；ECC 字节布局本身
+ *      预期不一致（U-Boot 448 B / 24bit@1K vs 内核 ONFI 744 B /
+ *      表项 40bit@1K），两套独立布局，只比主数据、不去对齐 OOB。
+ *
+ *    【验收（只认回显）】显式递本轮新编 dtb（照原链启动等于没改）；
+ *      dmesg 第一眼盯 Bad block table written / Ignoring bad block marker，
+ *      出现即停；并先确认内核 BBT 没把 0x2000000 起那几块判坏
+ *      （判坏会 pad 全 FF 或整块跳过，这轮就白测）。
+ *      两边同绝对偏移各读 1 页 8192 B：crc 相等 = 两套 ECC 解出同一
+ *      主数据、视图同构收口；不等或 uncorrectable = 直接锁 ECC 口径差。
+ *      「内核认 8G 还是 16G」并到同一次 bootm 看，结果只挂账，
+ *      不拿它换算偏移、不写进 mtdparts / root=。
+ *
+ *    红线：只读、不擦不写、不 saveenv、不动 bootcmd、不加 on-flash-bbt、
+ *      冻结区不建可写节点；diy.sh / workflow / .config / 四个散件全不动。
+ *
  *  编译与运行：
  *    1) 本文件实际路径 = devices/sunxi_cortexa7/dts/sun6i-a31s-sina31s.dts
  *       diy.sh 把它 cp 进 target/linux/sunxi/dts/ 供整包编译；
@@ -332,7 +386,8 @@
  *       地址 0x43000000 取自本机 U-Boot 日志 "fatload nand 0 43000000 script.bin"
  *       ★ 注意：上面第 4 条是旧版设计的历史记录，与板上实测跑通的
  *         FIT + TFTP 裸 cpio + rdinit 链不符，【不要照它改回去】。
- *    5) 全程只写 RAM，断电即恢复原安卓，NAND 一个字节不动
+ *    5) 旧 FEL 设计：全程只写 RAM，断电即恢复原安卓；
+ *       当前链路 = 只读 NAND + 写 RAM，NAND 一个字节不写（见 ★改动18）
  *
  *  历史坑（别再踩）：
  *    x 曾写成 #include "sun6i-a31.dtsi"  -> A31≠A31s，全盘时钟/引脚继承错误
@@ -731,24 +786,31 @@
  *     板上 0x0c600000 曾出现「首次写入不跳、首次物理断电冷启动读才跳」
  *     的写/读 BBT 视图不一致，内核若在 attach 时把重建的 BBT 写回 NAND，
  *     下次冷启动就会复现 initrd 错位（Initramfs unpacking failed）。
- *     故本轮只补描述、不写 NAND：控制器节点 + 一个 read-only 探测分区，
- *     仅用来让 /proc/mtd 出表；不读数据、不建可写分区、不擦不写。
+ *     故始终只补描述、不写 NAND：控制器节点 + read-only 探测分区，
+ *     不建可写分区、不擦不写、不加 on-flash-bbt、不写回 BBT。
  *
- *     【冻结 + 冗余带，用户拍板 512 MiB】0x00000000 ~ 0x20000000 不建任何
- *     MTD 分区节点，连设备号都不给，物理上远离 U-Boot 区：
- *       boot0 多份备份落在 0/1/2/4M（U-Boot sunxi_nand_spl.c boot_offsets）
- *       固化 env 主备在 0xc00000 / 0xe00000（saveenv 回显）
- *       安卓 fex 的 bootloader + env 是 0~16M / 16~32M
- *       FIT 槽 0x2000000(32M) / cpio 槽 0x4000000 起 / 首次擦除上界 0x14000000
- *       / 旧数据标记片起点 0x17a00000 —— 全部被冗余带包住，不需逐个避让
- *     0x20000000 = 512M 是 2MiB 擦除块的整倍数（256 块），余量 480 MiB。
+ *     【冻结 + 冗余带，★改动18 放宽后的当前口径】
+ *       只读不算碰前 512M：零擦除、零写入、零 OOB 改动。内核认盘时
+ *       建的是 chip 级内存 BBT，全片块首 OOB 早已被扫过，建不建分区
+ *       不改变这个事实；故原「0~512M 整段不建节点、不让固件知道」
+ *       放宽为「不建可写节点」，仅允许一个 read-only 分区映射
+ *       0x2000000 起 6 MiB（FIT 槽），用于两边 ECC 主数据比对。
+ *       冻结区 0x0~0x1000000 仍不建任何节点：
+ *         boot0 多份备份落在 0/1/2/4M（U-Boot sunxi_nand_spl.c boot_offsets）
+ *         固化 env 主备在 0xc00000 / 0xe00000（saveenv 回显）
+ *         安卓 fex 的 bootloader + env 是 0~16M / 16~32M
+ *       FIT 槽 0x2000000(32M) / cpio 槽 0x4000000 起 / 首次擦除上界
+ *       0x14000000 / 旧数据标记片起点 0x17a00000 —— 除 FIT 槽那一个
+ *       read-only 视图外，其余全部仍不给设备号、不建可写节点。
+ *       ★改动16 原落点 0x20000000(512M) 起 64M 已废弃：nand bad 实测
+ *       0x20000000~0x23e00000 连续 32 块全被标坏、读出全 FF，空比对。
  *
  *     【不照抄安卓 11 区】bootloader 16M / env 16M / boot 16M /
  *       system 768M / misc 16M / recovery 32M / private 16M / databk 128M /
  *       data 2560M / cache 32M(★非512M) / UDISK 剩余(约 9714M) —— 这套
  *     只作历史留档。原安卓 4.4 数据未删未格式化，那片是全志私有 OOB 标记，
  *     一擦就出事；最终固件布局留到「刷写」轮按当时稳定 BBT 视图重新选址。
- *     512M 只是认盘轮的临时落点，不是定案。
+ *     ★改动18 的 FIT 槽落点同样只是比对轮的临时视图，不是定案。
  *
  *     【BBT 视图会变，别拿当前 nand bad 表挑「干净区」】
  *       0x0c600000 从「表中没有」到「稳定有」就是实例，且 marker 的写入
@@ -850,7 +912,7 @@
 /* ============================================================
  *  ★改动16（认盘轮基线）—— NAND 控制器 + 只读探测分区
  *  ★改动17 在此基线上只把 nand@0 的 reg / allwinner,rb 改成 <0 1> 双 CS 数组，
- *    其余一字不动
+ *    其余一字不动；★改动18 再把 partition 落点从 512M 挪到 FIT 槽
  *
  *  为什么挂在根 '/' 下而不是 &soc：
  *    主线 sun6i-a31.dtsi 里没有 nfc 节点、也没有 nand 引脚组，用 &soc
@@ -858,9 +920,10 @@
  *    建 platform_device（本文件 reg_vcc3v3 就是这么挂的），reg 用绝对
  *    物理地址，效果等价且少一个依赖。
  *
- *  本轮只让内核「看见」NAND，不读数据、不写 NAND：
- *    分区全 read-only，0~512 MiB 不建任何 MTD 设备；不擦、不写、不建
- *    可写分区。理由见文件头 ★改动16 与末尾「冻结 + 冗余带」。
+ *  ★改动18：只读探测分区由 512M 落点挪到 FIT 槽 0x2000000 起 6 MiB，
+ *    只为让内核能读到「U-Boot 写进 NAND 的固件」做两边 ECC 主数据比对。
+ *    仍 read-only、不擦、不写、不建可写分区、不加 on-flash-bbt；
+ *    冻结区 0x0~0x1000000 不给设备号。理由与验收见文件头 ★改动18。
  * ============================================================ */
 / {
     nfc: nand@1c03000 {
@@ -895,15 +958,17 @@
                 #size-cells = <1>;
 
                 /*
-                 * 512 MiB 起、64 MiB，只读探测区。
-                 * 0x00000000~0x20000000 整段无分区节点 —— 冻结 + 冗余带，
-                 * 物理上远离 boot0 / proper / env / 两笔裸文件区。
-                 * 512M 是 2MiB 擦除块的 256 倍整倍数。
-                 * 此偏移只是认盘临时落点，不是最终固件布局。
+                 * ★改动18：FIT 槽 0x2000000（32 MiB）起、6 MiB 到 0x2600000，
+                 * 刚好盖住已写入的 FIT image（终点 0x2544000），只读。
+                 * 内核 mtd0 的 offset 0 ≡ NAND 绝对 0x2000000；
+                 * U-Boot 侧比对一律用同一绝对偏移，两边都线性不跳块。
+                 * 起止均为 2 MiB 擦除块整倍数（16 块 / 3 块）；
+                 * 冻结区 0x0~0x1000000 不建节点，其余前 512M 仍留白。
+                 * 此落点只是 ECC 比对轮的临时视图，不是最终固件布局。
                  */
-                partition@20000000 {
+                partition@2000000 {
                     label = "nand-recce";
-                    reg = <0x20000000 0x04000000>;
+                    reg = <0x02000000 0x00600000>;
                     read-only;
                 };
             };
