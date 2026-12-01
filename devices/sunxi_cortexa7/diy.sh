@@ -91,3 +91,49 @@ touch "$KCFG"
 # CI 日志早验：这一步几秒就跑完，不用等两小时才发现没生效
 echo "=== sunxi NAND kernel config ==="
 grep -E '^CONFIG_MTD_(RAW_NAND|NAND_ECC|NAND_SUNXI)=' "$KCFG"
+
+# ---------------------------------------------------------------
+# 认盘轮第二步：给内核补 H27UBG8T2BTR-BC 的 full-ID 表项
+#
+# 板上实测：sunxi_nand 已 probe，但 nand_detect() 走 ONFI/JEDEC
+# 参数页 CRC 全挂 -> "No NAND device found" -> /proc/mtd 空表。
+# 这颗 Hynix 老 MLC 不是 ONFI/JEDEC 芯片，历史上就会「偶然回 ONFI
+# 字样但参数页 CRC 不过」（2012 linux-mtd / 2016 LKML 同一颗芯片、
+# 同一个 1c03000.nand 控制器）。主线 6.12 的 nand_ids.c 只有
+# H27UCG8T2ATR / ETR，没有 UBG8T2B 系列。
+# 补 full-ID 表项后 nand_detect() 直接 goto ident_done，绕开参数页。
+#
+# 为什么写进内核补丁目录：diy.sh 跑在 OpenWrt 源码树里时，内核源码
+# 还没解压；target/linux/sunxi/patches-6.12/ 下的 .patch 会在 make
+# 的 Kernel/Prepare 阶段自动打到内核源码（上面 999-stmmac 那个
+# patch 走的就是同一条路，devices/common/diy.sh 往 pending-6.12
+# 下 wget 补丁也是同一套机制）。
+# ---------------------------------------------------------------
+KPATCH=target/linux/sunxi/patches-6.12/998-hynix-h27ubg8t2btr-nand-ids.patch
+mkdir -p "$(dirname "$KPATCH")"
+cat > "$KPATCH" <<'PATCH_EOF'
+diff --git a/drivers/mtd/nand/raw/nand_ids.c b/drivers/mtd/nand/raw/nand_ids.c
+--- a/drivers/mtd/nand/raw/nand_ids.c
++++ b/drivers/mtd/nand/raw/nand_ids.c
+@@ -23,1 +23,15 @@
+ struct nand_flash_dev nand_flash_ids[] = {
++  /* Hynix 4GiB MLC, full-ID entries (H27UBG8T2BTR-BC on A31s) */
++  {"H27UBG8T2BTR-BC 32G 3.3V 8-bit B-rev 640",
++    { .id = {0xad, 0xd7, 0x94, 0xda, 0x74, 0xc3} },
++      SZ_8K, SZ_4K, SZ_2M, NAND_NEED_SCRAMBLING, 6, 640,
++      NAND_ECC_INFO(40, SZ_1K) },
++  {"H27UBG8T2A 32G 3.3V 8-bit A-rev 448",
++    { .id = {0xad, 0xd7, 0x94, 0x9a, 0x74, 0x42} },
++      SZ_8K, SZ_4K, SZ_2M, 0, 6, 448,
++      NAND_ECC_INFO(24, SZ_1K) },
++  {"H27UBG8T2C 32G 3.3V 8-bit C-rev 640",
++    { .id = {0xad, 0xd7, 0x94, 0x91, 0x60, 0x44} },
++      SZ_8K, SZ_4K, SZ_2M, NAND_NEED_SCRAMBLING, 6, 640,
++      NAND_ECC_INFO(40, SZ_1K) },
++
+PATCH_EOF
+
+# CI 日志早验：这一步几秒就跑完，不用等两小时才发现补丁没生成
+echo "=== sunxi NAND ids patch ==="
+ls -l "$KPATCH"
+grep -c 'H27UBG8T2' "$KPATCH" || true
