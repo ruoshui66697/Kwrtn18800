@@ -168,9 +168,15 @@ PATCH_EOF
 #     nand_change_read_column_op 读 OOB，没补反加扰 → 加扰态 BBM
 #     0a/fe 被 nand_bbt.c 的 scan_ff_pattern 判成非 FF → 误标坏块，
 #     启动刷出连片 Bad eraseblock，dmesg 缓冲被冲爆
-#   - 本补丁只在该回退分支对 step0 前 2 字节再异或一次 randomizer
-#     state（异或自反），恢复 plain 0xff / 0x00；正常分支的
-#     get_prot_oob_bytes() 已反加扰，不重复处理
+#   - v2 改位：BBT 扫描实际走 ecc.read_oob =
+#     sunxi_nfc_hw_ecc_read_oob() -> read_page()。v1 只补了 PIO 的
+#     read_chunk ECC-failure 分支，擦除页（if (erased) return 1）与
+#     DMA 的 erased / ECC-error 分支根本不读 OOB，oob_poi 残留上一页
+#     的加扰 BBM → 连片误标（fit7 实测 2047 条，等于没收敛）
+#   - v2 在 read_oob 出口先用 raw 列读取当前页前 2 字节保证真值，
+#     再自适应 XOR page seed 归一：已是 0xff/0x00 就保持不动（避免
+#     正常分支的双重 XOR），否则只在结果落回 plain marker 时采纳；
+#     覆盖 PIO/DMA 全部分支，不动数据读路径
 #   - 不跳过 BBT 扫描、不改 badblock_pattern、不改 998 表项、不写 NAND
 #   - 验收：重出镜像后 dmesg | grep -c 'Bad eraseblock' 大幅下降；
 #     /proc/mtd 与 sysfs 744/40@1K 不变
@@ -182,34 +188,52 @@ cat > "$KPATCH996" <<'PATCH_EOF'
 diff --git a/drivers/mtd/nand/raw/sunxi_nand.c b/drivers/mtd/nand/raw/sunxi_nand.c
 --- a/drivers/mtd/nand/raw/sunxi_nand.c
 +++ b/drivers/mtd/nand/raw/sunxi_nand.c
-@@ -849,10 +849,22 @@
- 		nand_change_read_column_op(nand, oob_off, oob, ecc->bytes + 4,
- 					   false);
+@@ -1343,12 +1343,39 @@
+ 	return sunxi_nfc_hw_ecc_write_page(nand, buf, oob_required, page);
+ }
  
--		ret = nand_check_erased_ecc_chunk(data,	ecc->size,
--						  oob, ecc->bytes + 4,
--						  NULL, 0, ecc->strength);
--		if (ret >= 0)
--			raw_mode = 1;
-+		ret = nand_check_erased_ecc_chunk(data,	ecc->size,
-+						  oob, ecc->bytes + 4,
-+						  NULL, 0, ecc->strength);
-+		if (ret >= 0) {
-+			raw_mode = 1;
+-static int sunxi_nfc_hw_ecc_read_oob(struct nand_chip *nand, int page)
+-{
+-	u8 *buf = nand_get_data_buf(nand);
+-
+-	return nand->ecc.read_page(nand, buf, 1, page);
+-}
++static int sunxi_nfc_hw_ecc_read_oob(struct nand_chip *nand, int page)
++{
++	struct mtd_info *mtd = nand_to_mtd(nand);
++	u8 *buf = nand_get_data_buf(nand);
++	int ret;
 +
-+			/*
-+			 * OOB re-read with the randomizer disabled: the first
-+			 * two bytes are the scrambled BBM. XOR the page seed
-+			 * back (the operation is self-inverse) so the generic
-+			 * bad block scanner sees plain 0xff / 0x00 again.
-+			 * The normal path already de-randomizes via
-+			 * sunxi_nfc_hw_ecc_get_prot_oob_bytes().
-+			 */
-+			if (bbm && (nand->options & NAND_NEED_SCRAMBLING))
-+				sunxi_nfc_randomize_bbm(nand, page, oob);
++	ret = nand->ecc.read_page(nand, buf, 1, page);
++
++	/*
++	 * BBT scanning goes through ecc.read_oob() -> read_page(). Several
++	 * read_page branches (erased pages, ECC-error fallback, both in PIO
++	 * and DMA mode) never fill the first OOB bytes, so oob_poi keeps a
++	 * scrambled BBM (0x0a/0xfe) from an earlier page and the generic
++	 * scan_ff_pattern() reports the block as factory bad.
++	 * Re-read the two BBM bytes in raw mode, then XOR the page seed back
++	 * only when the result is a plain 0xff/0x00 marker. Idempotent: the
++	 * normal branch already de-randomizes those bytes.
++	 */
++	if (nand->options & NAND_NEED_SCRAMBLING) {
++		u8 *bbm = nand->oob_poi;
++
++		nand_change_read_column_op(nand, mtd->writesize, bbm, 2, false);
++		if (bbm[0] != 0xff && bbm[0] != 0x00) {
++			u8 save[2] = { bbm[0], bbm[1] };
++
++			sunxi_nfc_randomize_bbm(nand, page, bbm);
++			if (bbm[0] != 0xff && bbm[0] != 0x00)
++				memcpy(bbm, save, 2);
 +		}
- 	} else {
- 		memcpy_fromio(data, nfc->regs + NFC_RAM0_BASE, ecc->size);
++	}
++
++	return ret;
++}
+ 
+ static int sunxi_nfc_hw_ecc_write_oob(struct nand_chip *nand, int page)
+ {
 PATCH_EOF
 
 echo "=== sunxi NAND ids patch (丝印料号) ==="
