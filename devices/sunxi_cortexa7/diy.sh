@@ -113,9 +113,10 @@ grep -E '^CONFIG_MTD_(RAW_NAND|NAND_ECC|NAND_SUNXI)=' "$KCFG"
 #
 # 板上实测链路（fit4/fit5）：
 #   READID = 89 88 24 4b a9 84（len=6）；ONFI 参数页读得到但 CRC 不被
-#   内核采信；997 调试补丁 dump 出的 geom 字段已把 OOB 744 B 从推断
-#   升级为板上实测（page 8192 / spare 744 / 256 pages per block /
-#   4096 blocks per LUN / 1 LUN per CE / 2 bits per cell = MLC）。
+#   内核采信；早期 997 只 dump 解析后的 geom 字段（page 8192 / spare 744
+#   / 256 pages per block / 4096 blocks per LUN / 1 LUN per CE / MLC），
+#   属 B 级线索，不足以裁物理 OOB 真值。本轮把 997 恢复成完整 256×3
+#   原始 hex dump（A31S_ONFI_RAW），交离线脚本按 CRC 裁 448/744。
 #   主板拆盖丝印 = 29F16B08CCMF2（16 GB / 2 CE / 2 die，每 die 8 GiB）。
 #   DTS 只声明 CS0 一个片选，内核只认到 8192 MiB，与日志一致。
 #
@@ -158,11 +159,75 @@ diff --git a/drivers/mtd/nand/raw/nand_ids.c b/drivers/mtd/nand/raw/nand_ids.c
  	 * listed by full ID. We list them first so that we can easily identify
 PATCH_EOF
 
+# ---------------------------------------------------------------
+# ★改动19（997 恢复轮）：把 ONFI 参数页 3 份完整原始 hex 打进 dmesg
+#   - 早期 997 只打解析后的 geom 字段，撤掉后本轮恢复并改成完整页
+#   - 补丁内嵌在此，CI 的 Kernel/Prepare 阶段由 quilt 自动打到
+#     drivers/mtd/nand/raw/nand_onfi.c，和 998 同一条路
+#   - 只多一次 READ PARAMETER PAGE + 2 次列/数据读（全只读），额外约
+#     48 行 dmesg；不改 nand_ids.c 表项、不改 ECC、不写 NAND、不动探测判定
+#     （原 pbuf / CRC / bit-wise majority 一字未动，用私有 buffer 重读）
+#   - 验收：进 shell 跑 dmesg | grep -A 80 A31S_ONFI_RAW，整段贴离线脚本
+# ---------------------------------------------------------------
+KPATCH997="$PDIR/997-a31s-onfi-raw-dump.patch"
+cat > "$KPATCH997" <<'PATCH_EOF'
+diff --git a/drivers/mtd/nand/raw/nand_onfi.c b/drivers/mtd/nand/raw/nand_onfi.c
+--- a/drivers/mtd/nand/raw/nand_onfi.c
++++ b/drivers/mtd/nand/raw/nand_onfi.c
+@@ -12,6 +12,7 @@
+  * This file contains all ONFI helpers.
+  */
+ 
++#include <linux/printk.h>
+ #include <linux/slab.h>
+ 
+ #include "internals.h"
+@@ -215,6 +216,36 @@
+ 		}
+ 	}
+ 
++	/* A31s debug: dump all 3 raw ONFI parameter page copies (256 x 3).
++	 * Purely diagnostic: re-read into a private buffer, leaves the
++	 * detection path (pbuf / CRC / majority) untouched.
++	 */
++	{
++		u8 raw[ONFI_PARAM_PAGES * 256] = { 0 };
++		int k, r;
++
++		r = nand_read_param_page_op(chip, 0, raw, 256);
++		if (!r) {
++			for (k = 1; k < ONFI_PARAM_PAGES; k++) {
++				if (use_datain)
++					r = nand_read_data_op(chip, raw + k * 256,
++							      256, true, false);
++				else
++					r = nand_change_read_column_op(chip, 256 * k,
++							       raw + k * 256, 256,
++							       true);
++				if (r)
++					break;
++			}
++		}
++		for (k = 0; k < ONFI_PARAM_PAGES; k++) {
++			pr_info("A31S_ONFI_RAW page %d/%d\n", k, ONFI_PARAM_PAGES);
++			print_hex_dump(KERN_INFO, "A31S_ONFI_RAW ",
++				       DUMP_PREFIX_OFFSET, 16, 1,
++				       raw + k * 256, 256, false);
++		}
++	}
++
+ 	if (i == ONFI_PARAM_PAGES) {
+ 		const void *srcbufs[ONFI_PARAM_PAGES];
+ 		unsigned int j;
+PATCH_EOF
+
 echo "=== sunxi NAND ids patch (丝印料号) ==="
 ls -l "$KPATCH"
 grep -c '0x89, 0x88, 0x24' "$KPATCH" || true
 
-echo "=== sunxi NAND debug patch removed ==="
+echo "=== sunxi NAND debug patch (full ONFI raw dump) ==="
+ls -l "$KPATCH997"
+grep -c 'A31S_ONFI_RAW' "$KPATCH997" || true
 for p in 997-a31s-nand-detect-dbg.patch \
          998-intel-js29f64g08acmf3-nand-ids.patch \
          998-hynix-h27ubg8t2btr-nand-ids.patch; do
@@ -178,10 +243,10 @@ grep -A2 'IMAGES += kernel.bin rootfs.bin' "$IMG_MK" || true
 # ---------------------------------------------------------------
 # 本版「不做」清单（避免一次动多个变量）：
 #   - 不写 NAND、不 saveenv、不改 bootcmd、不加 nand-on-flash-bbt
-#   - DTS 功能行不动：仍是 nand@0 / CS0 / 512M 起 64MiB nand-recce
+#   - DTS 功能行不动：仍是 nand@0 / CS0 / 0x2000000 起 6MiB nand-recce
 #     → U 盘 dtb 不重产、不拔盘
 #   - 不补第二片选 nand@1（16G 视图留到挂根/刷写轮，先定双视图交集区）
 #   - 不加 UBI/UBIFS/squashfs+overlay 任何根形态 config，不改 bootargs
-#   - 撤掉 997 调试补丁后，dmesg 不再有 A31S_NAND_DBG / A31S_ONFI_RAW；
-#     认盘判据改看 device found / 8192 MiB / nand-recce 出表
+#   - 997 只加 dmesg 打印，不碰 998 表项 / DTS / bootargs / 板测；物理
+#     OOB 448/744 由离线脚本按原始 hex 的 CRC 裁决后再定下一步
 # ---------------------------------------------------------------
