@@ -160,65 +160,68 @@ diff --git a/drivers/mtd/nand/raw/nand_ids.c b/drivers/mtd/nand/raw/nand_ids.c
 PATCH_EOF
 
 # ---------------------------------------------------------------
-# ★改动19（997 恢复轮）：把 ONFI 参数页 3 份完整原始 hex 打进 dmesg
-#   - 早期 997 只打解析后的 geom 字段，撤掉后本轮恢复并改成完整页
-#   - 补丁内嵌在此，CI 的 Kernel/Prepare 阶段由 quilt 自动打到
-#     drivers/mtd/nand/raw/nand_onfi.c，和 998 同一条路
+# ★改动19b（997 改位轮）：把 ONFI 参数页 3 份完整原始 hex 打进 dmesg
+#   - 板上实测：998 的 full-ID 表项命中后 nand_detect() 直接 goto
+#     ident_done，nand_onfi_detect() 根本不被调用 → 旧 997 挂在
+#     nand_onfi.c 里一行都不打（两条 kmsg 捕获均 count=0）
+#   - 本轮把 dump 移到 nand_base.c 的 ident_done: 之后，无条件执行；
+#     不依赖 ONFI 探测是否被调用，998 表项 / DTS / bootargs 全不动
+#   - 补丁内嵌在此，CI 的 Kernel/Prepare 阶段由 quilt 自动打到内核
 #   - 只多一次 READ PARAMETER PAGE + 2 次列/数据读（全只读），额外约
-#     48 行 dmesg；不改 nand_ids.c 表项、不改 ECC、不写 NAND、不动探测判定
-#     （原 pbuf / CRC / bit-wise majority 一字未动，用私有 buffer 重读）
-#   - 验收：进 shell 跑 dmesg | grep -A 80 A31S_ONFI_RAW，整段贴离线脚本
+#     51 行 dmesg；不改 nand_ids.c 表项、不改 ECC、不写 NAND、不动探测判定
+#     （私有 buffer 重读，pbuf / CRC / bit-wise majority 一字未动）
+#   - 验收：架 /dev/kmsg 捕获后 unbind→bind，grep A31S_ONFI_RAW 取整段
+#     51 行贴离线脚本按 CRC 裁 448/744
 # ---------------------------------------------------------------
 KPATCH997="$PDIR/997-a31s-onfi-raw-dump.patch"
 cat > "$KPATCH997" <<'PATCH_EOF'
-diff --git a/drivers/mtd/nand/raw/nand_onfi.c b/drivers/mtd/nand/raw/nand_onfi.c
---- a/drivers/mtd/nand/raw/nand_onfi.c
-+++ b/drivers/mtd/nand/raw/nand_onfi.c
-@@ -12,6 +12,7 @@
-  * This file contains all ONFI helpers.
-  */
- 
+diff --git a/drivers/mtd/nand/raw/nand_base.c b/drivers/mtd/nand/raw/nand_base.c
+--- a/drivers/mtd/nand/raw/nand_base.c
++++ b/drivers/mtd/nand/raw/nand_base.c
+@@ -42,4 +42,5 @@
+ #include <linux/io.h>
+ #include <linux/mtd/partitions.h>
 +#include <linux/printk.h>
- #include <linux/slab.h>
- 
- #include "internals.h"
-@@ -215,6 +216,36 @@
- 		}
- 	}
- 
+ #include <linux/of.h>
+ #include <linux/gpio/consumer.h>
+@@ -5368,3 +5369,37 @@
+ ident_done:
 +	/* A31s debug: dump all 3 raw ONFI parameter page copies (256 x 3).
-+	 * Purely diagnostic: re-read into a private buffer, leaves the
-+	 * detection path (pbuf / CRC / majority) untouched.
++	 * Must live here: a full-ID table entry (998: 29F16B08CCMF2) makes
++	 * nand_detect() goto ident_done before nand_onfi_detect() is ever
++	 * called, so a dump inside nand_onfi.c would never execute.
++	 * Purely diagnostic: private buffer, own READ PARAMETER PAGE, leaves
++	 * pbuf / CRC / majority / memorg / table detection untouched.
 +	 */
 +	{
-+		u8 raw[ONFI_PARAM_PAGES * 256] = { 0 };
++		u8 raw[3 * 256] = { 0 };
 +		int k, r;
++		bool use_datain = !nand_has_exec_op(chip) ||
++				  chip->controller->supported_op.data_only_read;
 +
 +		r = nand_read_param_page_op(chip, 0, raw, 256);
 +		if (!r) {
-+			for (k = 1; k < ONFI_PARAM_PAGES; k++) {
++			for (k = 1; k < 3; k++) {
 +				if (use_datain)
 +					r = nand_read_data_op(chip, raw + k * 256,
 +							      256, true, false);
 +				else
 +					r = nand_change_read_column_op(chip, 256 * k,
-+							       raw + k * 256, 256,
-+							       true);
++							      raw + k * 256, 256, true);
 +				if (r)
 +					break;
 +			}
 +		}
-+		for (k = 0; k < ONFI_PARAM_PAGES; k++) {
-+			pr_info("A31S_ONFI_RAW page %d/%d\n", k, ONFI_PARAM_PAGES);
++		for (k = 0; k < 3; k++) {
++			pr_info("A31S_ONFI_RAW page %d/%d\\n", k, 3);
 +			print_hex_dump(KERN_INFO, "A31S_ONFI_RAW ",
 +				       DUMP_PREFIX_OFFSET, 16, 1,
 +				       raw + k * 256, 256, false);
 +		}
 +	}
 +
- 	if (i == ONFI_PARAM_PAGES) {
- 		const void *srcbufs[ONFI_PARAM_PAGES];
- 		unsigned int j;
+ 	if (!mtd->name)
+ 		mtd->name = chip->parameters.model;
 PATCH_EOF
 
 echo "=== sunxi NAND ids patch (丝印料号) ==="
@@ -247,6 +250,7 @@ grep -A2 'IMAGES += kernel.bin rootfs.bin' "$IMG_MK" || true
 #     → U 盘 dtb 不重产、不拔盘
 #   - 不补第二片选 nand@1（16G 视图留到挂根/刷写轮，先定双视图交集区）
 #   - 不加 UBI/UBIFS/squashfs+overlay 任何根形态 config，不改 bootargs
-#   - 997 只加 dmesg 打印，不碰 998 表项 / DTS / bootargs / 板测；物理
-#     OOB 448/744 由离线脚本按原始 hex 的 CRC 裁决后再定下一步
+#   - 997 只加 dmesg 打印（挂在 nand_detect 的 ident_done 之后），不碰
+#     998 表项 / DTS / bootargs / 板测；物理 OOB 448/744 由离线脚本按
+#     原始 hex 的 CRC 裁决后再定下一步
 # ---------------------------------------------------------------
