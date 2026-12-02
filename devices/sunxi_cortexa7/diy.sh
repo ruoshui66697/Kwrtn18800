@@ -113,10 +113,9 @@ grep -E '^CONFIG_MTD_(RAW_NAND|NAND_ECC|NAND_SUNXI)=' "$KCFG"
 #
 # 板上实测链路（fit4/fit5）：
 #   READID = 89 88 24 4b a9 84（len=6）；ONFI 参数页读得到但 CRC 不被
-#   内核采信；早期 997 只 dump 解析后的 geom 字段（page 8192 / spare 744
-#   / 256 pages per block / 4096 blocks per LUN / 1 LUN per CE / MLC），
-#   属 B 级线索，不足以裁物理 OOB 真值。本轮把 997 恢复成完整 256×3
-#   原始 hex dump（A31S_ONFI_RAW），交离线脚本按 CRC 裁 448/744。
+#   内核采信；物理 OOB 真值已由对方窗口 A 级交叉验证结案：
+#   744/40@1K（744−182 = 562 = 528 parity + 32 user + 2 marker），
+#   448/744 之争关闭，997 调试补丁已撤。
 #   主板拆盖丝印 = 29F16B08CCMF2（16 GB / 2 CE / 2 die，每 die 8 GiB）。
 #   DTS 只声明 CS0 一个片选，内核只认到 8192 MiB，与日志一致。
 #
@@ -136,7 +135,9 @@ PDIR=target/linux/sunxi/patches-6.12
 # 清掉所有历史补丁名，避免 CI 复用缓存时 quilt 重复/打到旧表项
 rm -f "$PDIR/998-hynix-h27ubg8t2btr-nand-ids.patch" \
       "$PDIR/998-intel-js29f64g08acmf3-nand-ids.patch" \
-      "$PDIR/997-a31s-nand-detect-dbg.patch"
+      "$PDIR/997-a31s-nand-detect-dbg.patch" \
+      "$PDIR/997-a31s-onfi-raw-dump.patch" \
+      "$PDIR/996-a31s-sunxi-nand-bbm-derandomize.patch"
 
 KPATCH="$PDIR/998-intel-29f16b08ccmf2-nand-ids.patch"
 mkdir -p "$PDIR"
@@ -160,80 +161,68 @@ diff --git a/drivers/mtd/nand/raw/nand_ids.c b/drivers/mtd/nand/raw/nand_ids.c
 PATCH_EOF
 
 # ---------------------------------------------------------------
-# ★改动19b（997 改位轮）：把 ONFI 参数页 3 份完整原始 hex 打进 dmesg
-#   - 板上实测：998 的 full-ID 表项命中后 nand_detect() 直接 goto
-#     ident_done，nand_onfi_detect() 根本不被调用 → 旧 997 挂在
-#     nand_onfi.c 里一行都不打（两条 kmsg 捕获均 count=0）
-#   - 本轮把 dump 移到 nand_base.c 的 ident_done: 之后，无条件执行；
-#     不依赖 ONFI 探测是否被调用，998 表项 / DTS / bootargs 全不动
-#   - 补丁内嵌在此，CI 的 Kernel/Prepare 阶段由 quilt 自动打到内核
-#   - 只多一次 READ PARAMETER PAGE + 2 次列/数据读（全只读），额外约
-#     51 行 dmesg；不改 nand_ids.c 表项、不改 ECC、不写 NAND、不动探测判定
-#     （私有 buffer 重读，pbuf / CRC / bit-wise majority 一字未动）
-#   - 验收：架 /dev/kmsg 捕获后 unbind→bind，grep A31S_ONFI_RAW 取整段
-#     51 行贴离线脚本按 CRC 裁 448/744
+# ★改动20（误标收敛轮）：扫描路径补 BBM 反加扰
+#   - 对方窗口 A 级结论：数据通路（sunxi NFC 硬件 ECC 读页）已有
+#     sunxi_nfc_randomize_bbm() 去扰，但 ECC 纠错失败回退到 raw 重读时
+#     （sunxi_nfc_hw_ecc_read_chunk 的 raw_mode 分支）只做
+#     nand_change_read_column_op 读 OOB，没补反加扰 → 加扰态 BBM
+#     0a/fe 被 nand_bbt.c 的 scan_ff_pattern 判成非 FF → 误标坏块，
+#     启动刷出连片 Bad eraseblock，dmesg 缓冲被冲爆
+#   - 本补丁只在该回退分支对 step0 前 2 字节再异或一次 randomizer
+#     state（异或自反），恢复 plain 0xff / 0x00；正常分支的
+#     get_prot_oob_bytes() 已反加扰，不重复处理
+#   - 不跳过 BBT 扫描、不改 badblock_pattern、不改 998 表项、不写 NAND
+#   - 验收：重出镜像后 dmesg | grep -c 'Bad eraseblock' 大幅下降；
+#     /proc/mtd 与 sysfs 744/40@1K 不变
+#   - 注意：U-Boot 侧 nand bad / nand write 的跳块判定是另一套源码，
+#     不在本文件里，需 U-Boot 侧同款补反加扰，写分区才不跳错块
 # ---------------------------------------------------------------
-KPATCH997="$PDIR/997-a31s-onfi-raw-dump.patch"
-cat > "$KPATCH997" <<'PATCH_EOF'
-diff --git a/drivers/mtd/nand/raw/nand_base.c b/drivers/mtd/nand/raw/nand_base.c
---- a/drivers/mtd/nand/raw/nand_base.c
-+++ b/drivers/mtd/nand/raw/nand_base.c
-@@ -42,4 +42,5 @@
- #include <linux/io.h>
- #include <linux/mtd/partitions.h>
-+#include <linux/printk.h>
- #include <linux/of.h>
- #include <linux/gpio/consumer.h>
-@@ -5368,3 +5369,37 @@
- ident_done:
-+	/* A31s debug: dump all 3 raw ONFI parameter page copies (256 x 3).
-+	 * Must live here: a full-ID table entry (998: 29F16B08CCMF2) makes
-+	 * nand_detect() goto ident_done before nand_onfi_detect() is ever
-+	 * called, so a dump inside nand_onfi.c would never execute.
-+	 * Purely diagnostic: private buffer, own READ PARAMETER PAGE, leaves
-+	 * pbuf / CRC / majority / memorg / table detection untouched.
-+	 */
-+	{
-+		u8 raw[3 * 256] = { 0 };
-+		int k, r;
-+		bool use_datain = !nand_has_exec_op(chip) ||
-+				  chip->controller->supported_op.data_only_read;
+KPATCH996="$PDIR/996-a31s-sunxi-nand-bbm-derandomize.patch"
+cat > "$KPATCH996" <<'PATCH_EOF'
+diff --git a/drivers/mtd/nand/raw/sunxi_nand.c b/drivers/mtd/nand/raw/sunxi_nand.c
+--- a/drivers/mtd/nand/raw/sunxi_nand.c
++++ b/drivers/mtd/nand/raw/sunxi_nand.c
+@@ -849,10 +849,22 @@
+ 		nand_change_read_column_op(nand, oob_off, oob, ecc->bytes + 4,
+ 					   false);
+ 
+-		ret = nand_check_erased_ecc_chunk(data,	ecc->size,
+-						  oob, ecc->bytes + 4,
+-						  NULL, 0, ecc->strength);
+-		if (ret >= 0)
+-			raw_mode = 1;
++		ret = nand_check_erased_ecc_chunk(data,	ecc->size,
++						  oob, ecc->bytes + 4,
++						  NULL, 0, ecc->strength);
++		if (ret >= 0) {
++			raw_mode = 1;
 +
-+		r = nand_read_param_page_op(chip, 0, raw, 256);
-+		if (!r) {
-+			for (k = 1; k < 3; k++) {
-+				if (use_datain)
-+					r = nand_read_data_op(chip, raw + k * 256,
-+							      256, true, false);
-+				else
-+					r = nand_change_read_column_op(chip, 256 * k,
-+							      raw + k * 256, 256, true);
-+				if (r)
-+					break;
-+			}
++			/*
++			 * OOB re-read with the randomizer disabled: the first
++			 * two bytes are the scrambled BBM. XOR the page seed
++			 * back (the operation is self-inverse) so the generic
++			 * bad block scanner sees plain 0xff / 0x00 again.
++			 * The normal path already de-randomizes via
++			 * sunxi_nfc_hw_ecc_get_prot_oob_bytes().
++			 */
++			if (bbm && (nand->options & NAND_NEED_SCRAMBLING))
++				sunxi_nfc_randomize_bbm(nand, page, oob);
 +		}
-+		for (k = 0; k < 3; k++) {
-+			pr_info("A31S_ONFI_RAW page %d/%d\\n", k, 3);
-+			print_hex_dump(KERN_INFO, "A31S_ONFI_RAW ",
-+				       DUMP_PREFIX_OFFSET, 16, 1,
-+				       raw + k * 256, 256, false);
-+		}
-+	}
-+
- 	if (!mtd->name)
- 		mtd->name = chip->parameters.model;
+ 	} else {
+ 		memcpy_fromio(data, nfc->regs + NFC_RAM0_BASE, ecc->size);
 PATCH_EOF
 
 echo "=== sunxi NAND ids patch (丝印料号) ==="
 ls -l "$KPATCH"
 grep -c '0x89, 0x88, 0x24' "$KPATCH" || true
 
-echo "=== sunxi NAND debug patch (full ONFI raw dump) ==="
-ls -l "$KPATCH997"
-grep -c 'A31S_ONFI_RAW' "$KPATCH997" || true
+echo "=== sunxi NAND BBM de-randomize patch ===="
+ls -l "$KPATCH996"
+grep -c 'sunxi_nfc_randomize_bbm' "$KPATCH996" || true
 for p in 997-a31s-nand-detect-dbg.patch \
-         998-intel-js29f64g08acmf3-nand-ids.patch \
-         998-hynix-h27ubg8t2btr-nand-ids.patch; do
+          997-a31s-onfi-raw-dump.patch \
+          998-intel-js29f64g08acmf3-nand-ids.patch \
+          998-hynix-h27ubg8t2btr-nand-ids.patch; do
   [ ! -e "$PDIR/$p" ] && echo "removed: $p"
 done
 
@@ -250,7 +239,6 @@ grep -A2 'IMAGES += kernel.bin rootfs.bin' "$IMG_MK" || true
 #     → U 盘 dtb 不重产、不拔盘
 #   - 不补第二片选 nand@1（16G 视图留到挂根/刷写轮，先定双视图交集区）
 #   - 不加 UBI/UBIFS/squashfs+overlay 任何根形态 config，不改 bootargs
-#   - 997 只加 dmesg 打印（挂在 nand_detect 的 ident_done 之后），不碰
-#     998 表项 / DTS / bootargs / 板测；物理 OOB 448/744 由离线脚本按
-#     原始 hex 的 CRC 裁决后再定下一步
+#   - 997 已撤（448/744 结案，不再需要 hex）；996 只补扫描路径 BBM
+#     反加扰，不碰 998 表项 / DTS / bootargs / 板测
 # ---------------------------------------------------------------
