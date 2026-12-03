@@ -1,0 +1,29 @@
+#!/bin/sh /etc/rc.common
+# Mount NAND "data" partition (UBI/UBIFS) as /overlay so uci survives reboot.
+# Only acts when the cmdline partitions dtb/kernel/data are present.
+# Never touches: USB/SD partition layout, boot logic, ENV, dtb partition.
+START=11
+
+boot() {
+	local n
+	n=$(awk '{gsub(/"/,"",$4); if ($4=="data") {gsub(/[^0-9]/,"",$1); print $1}}' /proc/mtd)
+	[ -n "$n" ] || return 0
+
+	# Already mounted -> nothing to do.
+	grep -q ' /overlay ubifs ' /proc/mounts && return 0
+
+	# On a Live USB system /overlay comes from the SD card (f2fs/ext4);
+	# leave it alone. On the NAND/initramfs system /overlay is tmpfs, so
+	# mounting UBI on top of it is exactly what we want.
+	if grep -q ' /overlay ' /proc/mounts; then
+		case "$(awk '$2=="/overlay" {print $3}' /proc/mounts)" in
+			tmpfs|rootfs|overlayfs) : ;;
+			*) return 0 ;;
+		esac
+	fi
+
+	[ -e /dev/ubi0 ] || ubiattach -m "$n" || return 1
+	[ -e /dev/ubi0_0 ] || ubimkvol /dev/ubi0 -N rootfs_data -m || return 1
+	mount -t ubifs ubi0:rootfs_data /overlay || return 1
+	mkdir -p /overlay/upper/etc/config
+}
