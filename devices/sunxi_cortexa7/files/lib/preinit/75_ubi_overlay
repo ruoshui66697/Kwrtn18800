@@ -1,0 +1,54 @@
+#!/bin/sh
+# A31s NAND cold boot -- persistent writable layer on the UBI "data" volume.
+#
+# This file is sourced by /etc/preinit via /lib/preinit/*, and registers a
+# preinit_essential hook: it runs before procd starts any service.
+#
+# Why per-directory overlay instead of one whole-root overlay:
+#   The NAND firmware is an initramfs image, so / is the kernel rootfs
+#   (initial ramfs). pivot_root(2) is forbidden on rootfs (EINVAL):
+#   "The rootfs (initial ramfs) cannot be pivot_root()ed."  fstools'
+#   mount_root -> mount_overlay -> fopivot -> pivot_root would fail here,
+#   and 80_mount_root is not even registered when INITRAMFS=1 (that is why
+#   the NAND boot log shows no "mount_root:" lines at all).
+#   Stacking an overlay on each writable top-level directory needs no
+#   pivot_root, no switch_root and no change to /proc /sys /dev /tmp.
+#
+# USB/SD Live boots carry root=/dev/sda2 and already own a whole-root f2fs
+# overlay; they are left completely alone.
+
+ubi_persist_overlay() {
+	local mtd_n dir
+
+	# NAND cold boot only. Live USB/SD keeps its own overlay.
+	grep -q 'root=/dev/' /proc/cmdline && return 0
+
+	# Idempotent: do not stack twice.
+	grep -q 'ubi0:rootfs_data' /proc/mounts && return 0
+
+	mtd_n=$(awk '{gsub(/"/,"",$4); if ($4=="data") {gsub(/[^0-9]/,"",$1); print $1}}' /proc/mtd)
+	[ -n "$mtd_n" ] || return 0
+
+	[ -e /dev/ubi0 ]   || /usr/sbin/ubiattach -m "$mtd_n" || return 0
+	[ -e /dev/ubi0_0 ] || /usr/sbin/ubimkvol /dev/ubi0 -N rootfs_data -m || return 0
+
+	mount -t ubifs ubi0:rootfs_data /overlay || return 0
+	mkdir -p /overlay/upper /overlay/work
+
+	# Directories that actually hold persistent data: uci config, opkg
+	# packages (/usr, plus /lib /bin /sbin when they are real dirs), LuCI
+	# web files, /root, /opt, /mnt. Symlinked ones resolve into /usr and
+	# are covered by its overlay, so skip them.
+	for dir in etc usr lib bin sbin www root opt mnt; do
+		[ -d "/$dir" ] || continue
+		[ -L "/$dir" ] && continue
+		grep -q " /$dir overlay " /proc/mounts && continue
+
+		mkdir -p "/overlay/upper/$dir" "/overlay/work/$dir"
+		mount -t overlay "overlayfs:/overlay/$dir" \
+			-o "noatime,lowerdir=/$dir,upperdir=/overlay/upper/$dir,workdir=/overlay/work/$dir" \
+			"/$dir" || :
+	done
+}
+
+boot_hook_add preinit_essential ubi_persist_overlay
