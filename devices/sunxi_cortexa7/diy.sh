@@ -42,7 +42,8 @@ define Device/infik_sina31s
 	kmod-nls-base kmod-nls-cp437 kmod-nls-iso8859-1 \
 	kmod-usb-net kmod-usb-net-cdc-ether kmod-usb-net-rndis \
 	kmod-usb-net-asix kmod-usb-net-dm9601-ether \
-	kmod-usb-net-sr9700 kmod-usb-net-mcs7830
+	kmod-usb-net-sr9700 kmod-usb-net-mcs7830 \
+	mtd nand-utils ubi-utils block-mount
   # 拆件轮：独立 kernel / rootfs 散件（不写 NAND、不改根形态）
   IMAGES += kernel.bin rootfs.bin
   IMAGE/kernel.bin := append-kernel
@@ -76,11 +77,45 @@ PY
 if ! grep -q 'CONFIG_TARGET_DEVICE_sunxi_cortexa7_DEVICE_infik_sina31s' .config; then
   echo "CONFIG_TARGET_DEVICE_sunxi_cortexa7_DEVICE_infik_sina31s=y" >> .config
 fi
+# 本轮：SD 卡 boot(FAT) 分区从默认 20MiB 扩到 64MiB，才能装下 payload.bin
+grep -q '^CONFIG_SUNXI_SD_BOOT_PARTSIZE=' .config || \
+ echo 'CONFIG_SUNXI_SD_BOOT_PARTSIZE=64' >> .config
 mkdir -p target/linux/sunxi/dts target/linux/sunxi/patches-6.12
 cp -f devices/sunxi_cortexa7/dts/sun6i-a31s-sina31s.dts target/linux/sunxi/dts/
 cp -f devices/sunxi_cortexa7/patches/999/999-stmmac-phylink-prepare-resume.patch target/linux/sunxi/patches-6.12/
 # 刷新时间戳，保证 defconfig 重新扫描板型清单
 touch "$IMG_MK" target/linux/sunxi/Makefile
+
+# ---------------------------------------------------------------
+# 本轮：把同批产出的 43MB initramfs-kernel.bin 作为 payload.bin 一起
+# 塞进 sdcard.img.gz 的 FAT(sda1) 分区。只多一个文件，不改分区表结构、
+# 不替换 uImage/boot.scr、不动启动逻辑。本板型是唯一选中的 profile，
+# 改全局 image/Makefile 对其余板型无副作用。
+# ---------------------------------------------------------------
+python3 - <<'PY'
+p = "target/linux/sunxi/image/Makefile"
+s = open(p).read()
+a = "\tmcopy -i $@.boot $(IMAGE_KERNEL) ::uImage\n"
+b = a + \
+    "\tls $(BIN_DIR)/*-infik_sina31s-initramfs-kernel.bin >/dev/null 2>&1 || { echo '!!! payload missing' >&2; exit 1; }\n" + \
+    "\tmcopy -i $@.boot $$(ls $(BIN_DIR)/*-infik_sina31s-initramfs-kernel.bin | head -n1) ::payload.bin\n"
+if "::payload.bin" not in s and a in s:
+    open(p, "w").write(s.replace(a, b, 1))
+    print("payload injection: OK")
+else:
+    print("payload injection: already present / anchor missing")
+PY
+
+# files/ 注入的 init.d 不会自动建 rc.d 软链；生成 uci-defaults 让首次
+# 开机立即挂 UBI 并 enable，保证 uci set -> reboot -> uci get 成立。
+mkdir -p files/etc/uci-defaults
+cat > files/etc/uci-defaults/98-ubi-overlay <<'EOF'
+#!/bin/sh
+/etc/init.d/ubi-overlay enable
+/etc/init.d/ubi-overlay boot
+exit 0
+EOF
+chmod 755 files/etc/uci-defaults/98-ubi-overlay
 
 # ---------------------------------------------------------------
 # 把 sunxi NAND 控制器驱动编进内核（=y，不是模块）——认盘轮已验，保留
@@ -312,7 +347,8 @@ grep -A2 'IMAGES += kernel.bin rootfs.bin' "$IMG_MK" || true
 #   - DTS 功能行不动：仍是 nand@0 / CS0 / 0x2000000 起 6MiB nand-recce
 #     → U 盘 dtb 不重产、不拔盘
 #   - 不补第二片选 nand@1（16G 视图留到挂根/刷写轮，先定双视图交集区）
-#   - 不加 UBI/UBIFS/squashfs+overlay 任何根形态 config，不改 bootargs
+#   - bootargs / 根形态选择不动：UBI/UBIFS 只作为内核能力 + 开机脚本
+#     挂 data 卷到 /overlay，不替换 squashfs 根、不改 U-Boot 传参
 #   - 997 已撤（448/744 结案，不再需要 hex）；996 只补扫描路径 BBM
 #     反加扰，不碰 998 表项 / DTS / bootargs / 板测
 # ---------------------------------------------------------------
