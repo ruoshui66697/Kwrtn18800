@@ -72,8 +72,19 @@ sync
 
 # 5) data partition: create the UBI volume only, never pre-write an image.
 #    Bad blocks inside data are managed by UBI itself.
+#    A blank (0xff) data partition has no UBI EC/VID headers, so ubiattach
+#    reports "no valid UBI magic". Format ONLY in that case (data partition
+#    alone), so re-running this installer never wipes an existing volume
+#    and the config it holds. dtb / kernel partitions are never formatted.
 DN=$(mtdnum data)
-[ -e /dev/ubi0 ] || ubiattach -m "$DN" || die "ubiattach failed"
+DDEV=/dev/mtd$DN
+if [ ! -e /dev/ubi0 ]; then
+	if ! ubiattach -m "$DN" 2>/dev/null; then
+		echo "install-to-nand: $DDEV blank, ubiformat (data only)"
+		ubiformat -y "$DDEV" || die "ubiformat failed"
+		ubiattach -m "$DN" || die "ubiattach failed after ubiformat (MLC check patched?)"
+	fi
+fi
 [ -e /dev/ubi0_0 ] || ubimkvol /dev/ubi0 -N rootfs_data -m || die "ubimkvol failed"
 
 echo "install-to-nand: DONE. Power off, remove USB, cold-boot from NAND."
