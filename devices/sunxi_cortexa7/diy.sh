@@ -80,6 +80,29 @@ fi
 # 本轮：SD 卡 boot(FAT) 分区从默认 20MiB 扩到 64MiB，才能装下 payload.bin
 grep -q '^CONFIG_SUNXI_SD_BOOT_PARTSIZE=' .config || \
  echo 'CONFIG_SUNXI_SD_BOOT_PARTSIZE=64' >> .config
+# ---------------------------------------------------------------
+# 本轮：nand-utils / ubi-utils 真正进 rootfs
+# 板上实测只有 /sbin/mtd，flash_erase / nandwrite / ubiattach /
+# ubimkvol 全 MISSING，install-to-nand 会防呆退出。根因：这两个包带
+# DEPENDS:=@NAND_SUPPORT，而 sunxi target FEATURES 不含 nand，包在
+# defconfig 里不可见，DEVICE_PACKAGES 写了也被静默跳过。
+# 修法：显式选中符号 + 去掉 Makefile 里的可见性限制，双保险。
+# 只改编译期配置，不动内核 / dtb / 分区表 / 启动逻辑。
+# ---------------------------------------------------------------
+for sym in CONFIG_NAND_SUPPORT \
+           CONFIG_PACKAGE_nand-utils \
+           CONFIG_PACKAGE_ubi-utils \
+           CONFIG_PACKAGE_mtd \
+           CONFIG_PACKAGE_block-mount; do
+  grep -q "^$sym=y" .config || echo "$sym=y" >> .config
+done
+for mk in package/utils/mtd-utils/Makefile package/system/mtd-utils/Makefile; do
+  [ -f "$mk" ] || continue
+  sed -i '/DEPENDS.*NAND_SUPPORT/s/@NAND_SUPPORT//g' "$mk"
+done
+echo "=== nand/ubi utils rootfs config ==="
+grep -E '^CONFIG_(NAND_SUPPORT|PACKAGE_(nand-utils|ubi-utils|mtd|block-mount))=' .config
+
 mkdir -p target/linux/sunxi/dts target/linux/sunxi/patches-6.12
 cp -f devices/sunxi_cortexa7/dts/sun6i-a31s-sina31s.dts target/linux/sunxi/dts/
 cp -f devices/sunxi_cortexa7/patches/999/999-stmmac-phylink-prepare-resume.patch target/linux/sunxi/patches-6.12/
