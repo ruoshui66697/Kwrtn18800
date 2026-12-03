@@ -129,24 +129,49 @@ else:
     print("payload injection: already present / anchor missing")
 PY
 
-# files/ 注入的 init.d 不会自动建 rc.d 软链；生成 uci-defaults 让首次
-# 开机立即挂 UBI 并 enable，保证 uci set -> reboot -> uci get 成立。
+# ---------------------------------------------------------------
+# 整根持久层（B 方案）：旧 init.d 方案整个退役
+#
+# 旧版用 files/etc/init.d/ubi-overlay + 98-uci-defaults，在开机之后
+# 只把 /etc/config 单独 bind 到 UBI 卷上：uci 配置能留，装包、root
+# 密码、插件数据、网页文件全在内存里，冷启就没。
+# 现在改由 files/lib/preinit/75_ubi_overlay 在 preinit_essential
+# 阶段（procd 起服务之前）挂 UBI 卷，给 etc usr www root opt mnt
+# 逐目录叠 overlay，upper/work 全落在 UBIFS 上。路径一个字不变，
+# 装包、改密码、配置、插件数据冷启全留。
+# 它不调 mount_root、不 pivot_root（initramfs 的 rootfs 不许换根，
+# 且 INITRAMFS=1 时 80_mount_root 根本不注册 do_mount_root）；
+# 任何一步挂不上就 return 0 退回内存根，照常进 shell，不会变砖。
+# Live USB 支 cmdline 带 root=/dev/sda2，75 开头直接跳过，卡上那套
+# f2fs 整根 overlay 原样不动。
+#
+# 所以这里做三件事：
+#   1) 不再生成 98-ubi-overlay，并清掉上版构建树里可能残留的副本
+#   2) 把旧 init.d 脚本从 files/ 移除，不让它进固件、不再重复绑
+#      /etc/config（否则会在已叠好的 /etc 上再套一层，把配置搞乱）
+#   3) 补齐新脚本与安装脚本的执行位（workflow cp -rf 不保留权限，
+#      板上已实证 /sbin/install-to-nand -> Permission denied）
+# ---------------------------------------------------------------
 mkdir -p files/etc/uci-defaults
-cat > files/etc/uci-defaults/98-ubi-overlay <<'EOF'
-#!/bin/sh
-/etc/init.d/ubi-overlay enable
-/etc/init.d/ubi-overlay boot
-exit 0
-EOF
-chmod 755 files/etc/uci-defaults/98-ubi-overlay
+rm -f files/etc/uci-defaults/98-ubi-overlay \
+      files/etc/init.d/ubi-overlay
 
-# workflow 用 cp -rf 把 devices/<target>/. 拷进源码根，不保留执行位。
-# 板上已实证 /sbin/install-to-nand -> Permission denied；同理
-# 98-uci-defaults 里 /etc/init.d/ubi-overlay enable 也会失败。
-# 这里补齐，让命令可直接敲、overlay 开机真能挂上。
-for f in files/sbin/install-to-nand files/etc/init.d/ubi-overlay; do
-  [ -f "$f" ] && chmod 755 "$f"
+# 早验：新脚本没随仓库一起放进来就立刻失败，别等两小时编完才发现
+# 固件里根本没有持久层。75 是被 /etc/preinit source 的，chmod 只是
+# 保持注入目录权限一致。
+[ -f files/lib/preinit/75_ubi_overlay ] || {
+  echo "!!! files/lib/preinit/75_ubi_overlay missing, abort" >&2
+  exit 1
+}
+for f in files/sbin/install-to-nand \
+         files/lib/preinit/75_ubi_overlay; do
+  if [ -f "$f" ]; then chmod 755 "$f"; fi
 done
+
+echo "=== persistent overlay preinit ==="
+ls -l files/lib/preinit/75_ubi_overlay
+[ -e files/etc/init.d/ubi-overlay ] && echo "!!! old init.d still present" || echo "old init.d: removed"
+[ -e files/etc/uci-defaults/98-ubi-overlay ] && echo "!!! 98 still present" || echo "98-ubi-overlay: removed"
 
 # ---------------------------------------------------------------
 # 把 sunxi NAND 控制器驱动编进内核（=y，不是模块）——认盘轮已验，保留
@@ -413,5 +438,6 @@ grep -A2 'IMAGES += kernel.bin rootfs.bin' "$IMG_MK" || true
 #     挂 data 卷到 /overlay，不替换 squashfs 根、不改 U-Boot 传参
 #   - 997 已撤（448/744 结案，不再需要 hex）；996 只补扫描路径 BBM
 #     反加扰，不碰 998 表项 / DTS / bootargs / 板测
-#   - 本轮新增 995（放行 UBI MLC 检查）+ 注入脚本 chmod；DTS/dtb 仍不动
+#   - 本轮新增 995（放行 UBI MLC 检查）+ 退役旧 init.d、改用
+#     preinit 75 逐目录 overlay；DTS/dtb 仍不动
 # ---------------------------------------------------------------
