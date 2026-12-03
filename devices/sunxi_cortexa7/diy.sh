@@ -140,6 +140,14 @@ exit 0
 EOF
 chmod 755 files/etc/uci-defaults/98-ubi-overlay
 
+# workflow 用 cp -rf 把 devices/<target>/. 拷进源码根，不保留执行位。
+# 板上已实证 /sbin/install-to-nand -> Permission denied；同理
+# 98-uci-defaults 里 /etc/init.d/ubi-overlay enable 也会失败。
+# 这里补齐，让命令可直接敲、overlay 开机真能挂上。
+for f in files/sbin/install-to-nand files/etc/init.d/ubi-overlay; do
+  [ -f "$f" ] && chmod 755 "$f"
+done
+
 # ---------------------------------------------------------------
 # 把 sunxi NAND 控制器驱动编进内核（=y，不是模块）——认盘轮已验，保留
 #
@@ -202,7 +210,38 @@ rm -f "$PDIR/998-hynix-h27ubg8t2btr-nand-ids.patch" \
       "$PDIR/998-intel-js29f64g08acmf3-nand-ids.patch" \
       "$PDIR/997-a31s-nand-detect-dbg.patch" \
       "$PDIR/997-a31s-onfi-raw-dump.patch" \
-      "$PDIR/996-a31s-sunxi-nand-bbm-derandomize.patch"
+      "$PDIR/996-a31s-sunxi-nand-bbm-derandomize.patch" \
+      "$PDIR/995-a31s-ubi-mlc-allow.patch"
+
+# ---------------------------------------------------------------
+# 本轮：放宽 UBI 对 MLC NAND 的硬拒绝（drivers/mtd/ubi/build.c）
+# 板上实测：ubi: refuse attaching mtd2 - MLC NAND is not supported / error 22。
+# 该芯片是 Intel 29F16B08CCMF2（MLC），驱动未声明 MTD_SLC_ON_MLC_EMULATION，
+# v6.12 build.c 命中即 return -EINVAL，没有 Kconfig 开关可绕；
+# UBIFS 侧已核无同类硬拒绝。data 卷只存 /etc/config 文本、写入量极小，
+# 放行同时保留 pr_warn 留痕。走 target/linux/sunxi/patches-6.12/，
+# 与 996/998/999 同一条 Kernel/Prepare 自动打补丁路径。
+# ---------------------------------------------------------------
+mkdir -p "$PDIR"
+cat > "$PDIR/995-a31s-ubi-mlc-allow.patch" <<'PATCH_EOF'
+--- a/drivers/mtd/ubi/build.c
++++ b/drivers/mtd/ubi/build.c
+@@ -897,9 +897,9 @@
+ 	 */
+ 	if (mtd->type == MTD_MLCNANDFLASH &&
+ 	    !(mtd->flags & MTD_SLC_ON_MLC_EMULATION)) {
+-		pr_err("ubi: refuse attaching mtd%d - MLC NAND is not supported\n",
++		pr_warn("ubi: attaching MLC NAND mtd%d without SLC emulation - "
++			"use with care (small config-only volume)\n",
+ 			mtd->index);
+-		return -EINVAL;
+ 	}
+ 
+ 	/* UBI cannot work on flashes with zero erasesize. */
+PATCH_EOF
+
+echo "=== UBI MLC allow patch ==="
+grep -c 'attaching MLC NAND' "$PDIR/995-a31s-ubi-mlc-allow.patch" || true
 
 KPATCH="$PDIR/998-intel-29f16b08ccmf2-nand-ids.patch"
 mkdir -p "$PDIR"
@@ -374,4 +413,5 @@ grep -A2 'IMAGES += kernel.bin rootfs.bin' "$IMG_MK" || true
 #     挂 data 卷到 /overlay，不替换 squashfs 根、不改 U-Boot 传参
 #   - 997 已撤（448/744 结案，不再需要 hex）；996 只补扫描路径 BBM
 #     反加扰，不碰 998 表项 / DTS / bootargs / 板测
+#   - 本轮新增 995（放行 UBI MLC 检查）+ 注入脚本 chmod；DTS/dtb 仍不动
 # ---------------------------------------------------------------
