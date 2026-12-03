@@ -1,12 +1,15 @@
 #!/bin/sh
 # install-to-nand
-# Write the currently running SD/USB firmware into the NAND kernel partition.
-# Never touches: USB partition table, boot logic, ENV, dtb partition, 996/998.
+# Write the firmware payload carried by this SD/USB image into the NAND
+# kernel partition. The payload lives on the boot FAT partition (sda1) as
+# payload.bin; it is read-only from the running system.
+# Never touches: USB/SD partition table, boot.scr, uImage, boot logic, ENV,
+#                dtb partition, 996/998 kernel patches.
 # Usage: install-to-nand
 set -e
 
-PAYLOAD_BUILTIN=/lib/install-to-nand/payload.bin
-IMG=""
+MIN_SIZE=$((20 * 1024 * 1024))   # refuse old 5.8 MiB uImage by design
+PAYLOAD_NAME=payload.bin
 
 die() { echo "install-to-nand: $*" >&2; exit 1; }
 
@@ -21,33 +24,43 @@ for p in dtb kernel data; do
 	[ -n "$(mtdnum $p)" ] || die "partition '$p' missing"
 done
 
-# 2) Locate the image: builtin payload first, then the boot medium (read-only).
-#    Scanning the medium does NOT change its layout or boot files.
-if [ -s "$PAYLOAD_BUILTIN" ]; then
-	IMG=$PAYLOAD_BUILTIN
-else
-	for d in /mnt/sda1 /mnt/usb /boot /media/* /mnt/*; do
-		[ -n "$IMG" ] && break
-		for f in "$d"/uImage "$d"/*-initramfs-kernel.bin; do
-			if [ -s "$f" ]; then IMG=$f; break; fi
-		done
+# 2) Locate payload.bin on the boot medium. Deliberately NEVER look at
+#    uImage: that is the small split kernel and must not be flashed.
+find_payload() {
+	for d in /mnt/sda1 /mnt/usb /boot /media/* /mnt/* /lib/install-to-nand; do
+		if [ -s "$d/$PAYLOAD_NAME" ]; then
+			echo "$d/$PAYLOAD_NAME"
+			return 0
+		fi
 	done
-fi
-[ -n "$IMG" ] || die "no image found (builtin payload and boot medium both empty)"
+	mp=/mnt/install-payload
+	mkdir -p "$mp"
+	if mount -o ro /dev/sda1 "$mp" 2>/dev/null; then
+		if [ -s "$mp/$PAYLOAD_NAME" ]; then
+			echo "$mp/$PAYLOAD_NAME"
+			return 0
+		fi
+	fi
+	return 1
+}
+
+IMG=$(find_payload) || \
+	die "$PAYLOAD_NAME not found on boot medium (sda1); image not built with payload yet"
 
 SIZE=$(stat -c %s "$IMG")
-[ "$SIZE" -gt 1000000 ] || die "image too small ($SIZE B), refuse"
-echo "install-to-nand: image $IMG ($SIZE B)"
+[ "$SIZE" -gt "$MIN_SIZE" ] || \
+	die "payload too small ($SIZE B < $MIN_SIZE B), refuse (will not flash uImage)"
+echo "install-to-nand: payload $IMG ($SIZE B)"
 
 # 3) Optional checksum
-if [ -f "${IMG}.sha256" ]; then
-	( cd "$(dirname "$IMG")" && sha256sum -c "$(basename "$IMG").sha256" ) || \
+if [ -f "$(dirname "$IMG")/payload.sha256" ]; then
+	( cd "$(dirname "$IMG")" && sha256sum -c payload.sha256 ) || \
 		die "sha256 mismatch"
 fi
 
 # 4) Write kernel partition by label; erase only the blocks the image needs.
-#    nandwrite goes through the MTD layer (HW ECC fills OOB), same view as
-#    U-Boot nand write. Tail pages stay 0xff because flash_erase covers them.
+#    nandwrite goes through the MTD layer (HW ECC fills OOB); tail pages
+#    stay 0xff because flash_erase covers whole eraseblocks.
 KN=$(mtdnum kernel)
 KDEV=/dev/mtd$KN
 ERASE=$(cat /sys/class/mtd/mtd$KN/erasesize)
