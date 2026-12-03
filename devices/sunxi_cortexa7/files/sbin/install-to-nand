@@ -1,0 +1,66 @@
+#!/bin/sh
+# install-to-nand
+# Write the currently running SD/USB firmware into the NAND kernel partition.
+# Never touches: USB partition table, boot logic, ENV, dtb partition, 996/998.
+# Usage: install-to-nand
+set -e
+
+PAYLOAD_BUILTIN=/lib/install-to-nand/payload.bin
+IMG=""
+
+die() { echo "install-to-nand: $*" >&2; exit 1; }
+
+mtdnum() {
+	awk -v n="$1" '{gsub(/"/,"",$4); if ($4==n) {gsub(/[^0-9]/,"",$1); print $1}}' /proc/mtd
+}
+
+# 1) cmdline partitions must be exactly: dtb / kernel / data
+[ "$(grep -c '^mtd[0-9]' /proc/mtd)" -eq 3 ] || \
+	die "/proc/mtd is not 3 entries (check mtdparts= in bootargs)"
+for p in dtb kernel data; do
+	[ -n "$(mtdnum $p)" ] || die "partition '$p' missing"
+done
+
+# 2) Locate the image: builtin payload first, then the boot medium (read-only).
+#    Scanning the medium does NOT change its layout or boot files.
+if [ -s "$PAYLOAD_BUILTIN" ]; then
+	IMG=$PAYLOAD_BUILTIN
+else
+	for d in /mnt/sda1 /mnt/usb /boot /media/* /mnt/*; do
+		[ -n "$IMG" ] && break
+		for f in "$d"/uImage "$d"/*-initramfs-kernel.bin; do
+			if [ -s "$f" ]; then IMG=$f; break; fi
+		done
+	done
+fi
+[ -n "$IMG" ] || die "no image found (builtin payload and boot medium both empty)"
+
+SIZE=$(stat -c %s "$IMG")
+[ "$SIZE" -gt 1000000 ] || die "image too small ($SIZE B), refuse"
+echo "install-to-nand: image $IMG ($SIZE B)"
+
+# 3) Optional checksum
+if [ -f "${IMG}.sha256" ]; then
+	( cd "$(dirname "$IMG")" && sha256sum -c "$(basename "$IMG").sha256" ) || \
+		die "sha256 mismatch"
+fi
+
+# 4) Write kernel partition by label; erase only the blocks the image needs.
+#    nandwrite goes through the MTD layer (HW ECC fills OOB), same view as
+#    U-Boot nand write. Tail pages stay 0xff because flash_erase covers them.
+KN=$(mtdnum kernel)
+KDEV=/dev/mtd$KN
+ERASE=$(cat /sys/class/mtd/mtd$KN/erasesize)
+BLOCKS=$(( (SIZE + ERASE - 1) / ERASE ))
+echo "install-to-nand: writing $KDEV ($BLOCKS eraseblocks)"
+flash_erase -q "$KDEV" 0 "$BLOCKS" || die "flash_erase failed"
+nandwrite -p -s 0 "$KDEV" "$IMG" || die "nandwrite failed"
+sync
+
+# 5) data partition: create the UBI volume only, never pre-write an image.
+#    Bad blocks inside data are managed by UBI itself.
+DN=$(mtdnum data)
+[ -e /dev/ubi0 ] || ubiattach -m "$DN" || die "ubiattach failed"
+[ -e /dev/ubi0_0 ] || ubimkvol /dev/ubi0 -N rootfs_data -m || die "ubimkvol failed"
+
+echo "install-to-nand: DONE. Power off, remove USB, cold-boot from NAND."
