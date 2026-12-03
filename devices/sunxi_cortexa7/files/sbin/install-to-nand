@@ -70,14 +70,27 @@ flash_erase -q "$KDEV" 0 "$BLOCKS" || die "flash_erase failed"
 nandwrite -p -s 0 "$KDEV" "$IMG" || die "nandwrite failed"
 sync
 
-# 5) data partition: create the UBI volume only, never pre-write an image.
-#    Bad blocks inside data are managed by UBI itself.
-#    A blank (0xff) data partition has no UBI EC/VID headers, so ubiattach
-#    reports "no valid UBI magic". Format ONLY in that case (data partition
-#    alone), so re-running this installer never wipes an existing volume
-#    and the config it holds. dtb / kernel partitions are never formatted.
+# 5) data partition: ALWAYS start from a fresh volume on every install.
+#    Old upper/ (packages, root password, uci config, plugin data) from a
+#    previous firmware must NOT be inherited by the new one -- that is what
+#    caused "old data read back and errors". Rule:
+#      reboot          -> data survives (persistent)
+#      install-to-nand -> factory-clean slate (old data all gone)
+#    - Already attached: drop EVERY existing UBI volume, then create a new
+#      empty rootfs_data. UBI un-maps/erases its PEBs, so no stale file is
+#      ever visible to the next boot. Fast (seconds), no full-chip scan.
+#    - Blank (0xff) partition with no EC/VID headers: ubiattach fails, so
+#      format ONCE, then attach. This is the only case that scans all PEBs.
+#    dtb / kernel partitions are NEVER formatted here.
 DN=$(mtdnum data)
 DDEV=/dev/mtd$DN
+
+# Unmount any auto-mounted UBI volume (never touch /overlay: on a Live USB
+# boot /overlay is the SD card f2fs overlay, not our NAND volume).
+for mp in $(awk '$1 ~ /^\/dev\/ubi0_/ {print $2}' /proc/mounts); do
+	umount "$mp" 2>/dev/null || true
+done
+
 if [ ! -e /dev/ubi0 ]; then
 	if ! ubiattach -m "$DN" 2>/dev/null; then
 		echo "install-to-nand: $DDEV blank, ubiformat (data only)"
@@ -85,6 +98,21 @@ if [ ! -e /dev/ubi0 ]; then
 		ubiattach -m "$DN" || die "ubiattach failed after ubiformat (MLC check patched?)"
 	fi
 fi
-[ -e /dev/ubi0_0 ] || ubimkvol /dev/ubi0 -N rootfs_data -m || die "ubimkvol failed"
+
+# Drop all old volumes. If this fails, stop: installing on top of stale data
+# is exactly the mixed state we must avoid.
+dropped=0
+for v in /dev/ubi0_*; do
+	[ -e "$v" ] || continue
+	vid=${v##*ubi0_}
+	ubirmvol /dev/ubi0 -n "$vid" || die "ubirmvol (vol $vid) failed; old data NOT cleared"
+	dropped=1
+done
+if [ "$dropped" = 1 ]; then
+	echo "install-to-nand: old data volume(s) dropped -> factory-clean"
+fi
+
+ubimkvol /dev/ubi0 -N rootfs_data -m || die "ubimkvol failed"
+sync
 
 echo "install-to-nand: DONE. Power off, remove USB, cold-boot from NAND."
