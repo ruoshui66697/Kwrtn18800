@@ -178,13 +178,20 @@ grep -q 'ubidetach' files/lib/preinit/75_ubi_overlay || {
   echo "!!! 75_ubi_overlay has no Live detach branch, abort" >&2
   exit 1
 }
+# 97-storage-display 是 /etc/uci-defaults 脚本，boot 按执行位跑；
+# workflow cp -rf 不带权限，漏 chmod 就永远不执行（板上已实证）。
+[ -f files/etc/uci-defaults/97-storage-display ] || {
+  echo "!!! files/etc/uci-defaults/97-storage-display missing, abort" >&2
+  exit 1
+}
 for f in files/sbin/install-to-nand \
-         files/lib/preinit/75_ubi_overlay; do
+         files/lib/preinit/75_ubi_overlay \
+         files/etc/uci-defaults/97-storage-display; do
   if [ -f "$f" ]; then chmod 755 "$f"; fi
 done
 
 echo "=== persistent overlay preinit ==="
-ls -l files/lib/preinit/75_ubi_overlay
+ls -l files/lib/preinit/75_ubi_overlay files/etc/uci-defaults/97-storage-display
 [ -e files/etc/init.d/ubi-overlay ] && echo "!!! old init.d still present" || echo "old init.d: removed"
 [ -e files/etc/uci-defaults/98-ubi-overlay ] && echo "!!! 98 still present" || echo "98-ubi-overlay: removed"
 
