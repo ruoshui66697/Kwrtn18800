@@ -17,6 +17,13 @@ mtdnum() {
 	awk -v n="$1" '{gsub(/"/,"",$4); if ($4==n) {gsub(/[^0-9]/,"",$1); print $1}}' /proc/mtd
 }
 
+# 0) This is the ONLY sanctioned way to write NAND, and it must run from
+#    the USB/SD Live boot. On a NAND cold boot the data volume IS the root
+#    (75_ubi_overlay stacked /etc /usr /www ... on it), so dropping it would
+#    be pulling the floor out from under yourself (ubirmvol -> -16 EBUSY).
+grep -q 'root=/dev/' /proc/cmdline || \
+	die "run this from the USB/SD Live boot (NAND cold boot uses the data volume as its root)"
+
 # 1) cmdline partitions must be exactly: dtb / kernel / data
 [ "$(grep -c '^mtd[0-9]' /proc/mtd)" -eq 3 ] || \
 	die "/proc/mtd is not 3 entries (check mtdparts= in bootargs)"
@@ -69,28 +76,39 @@ echo "install-to-nand: writing $KDEV ($BLOCKS eraseblocks)"
 flash_erase -q "$KDEV" 0 "$BLOCKS" || die "flash_erase failed"
 nandwrite -p -s 0 "$KDEV" "$IMG" || die "nandwrite failed"
 sync
-
 # 5) data partition: ALWAYS start from a fresh volume on every install.
 #    Old upper/ (packages, root password, uci config, plugin data) from a
 #    previous firmware must NOT be inherited by the new one -- that is what
 #    caused "old data read back and errors". Rule:
 #      reboot          -> data survives (persistent)
 #      install-to-nand -> factory-clean slate (old data all gone)
-#    - Already attached: drop EVERY existing UBI volume, then create a new
-#      empty rootfs_data. UBI un-maps/erases its PEBs, so no stale file is
-#      ever visible to the next boot. Fast (seconds), no full-chip scan.
-#    - Blank (0xff) partition with no EC/VID headers: ubiattach fails, so
-#      format ONCE, then attach. This is the only case that scans all PEBs.
+#
+#    Live boot: 75_ubi_overlay detached the kernel's auto-attached UBI
+#    device in preinit_essential, so the NAND volume is NOT our root here
+#    and ubirmvol no longer returns -16. We attach the data partition
+#    EXPLICITLY (the only place a Live boot touches NAND data), drop every
+#    old volume and create a new empty rootfs_data.
+#      - Already a valid UBI device: drop volumes (fast, seconds).
+#      - Blank (0xff) partition with no EC/VID headers: format ONCE, then
+#        attach. This is the only case that scans all PEBs (~80 s).
+#      - Unexpected holder: fall back to detach + format, never leave a
+#        mixed old/new state.
 #    dtb / kernel partitions are NEVER formatted here.
 DN=$(mtdnum data)
 DDEV=/dev/mtd$DN
 
-# Unmount any auto-mounted UBI volume (never touch /overlay: on a Live USB
-# boot /overlay is the SD card f2fs overlay, not our NAND volume).
-for mp in $(awk '$1 ~ /^\/dev\/ubi0_/ {print $2}' /proc/mounts); do
-	umount "$mp" 2>/dev/null || true
+# automount/ubihealthd may have re-attached a volume and mounted it under
+# /mnt. Drop those mounts only; never umount / or /overlay (that is the
+# card's f2fs root on a Live boot).
+/etc/init.d/ubihealthd stop 2>/dev/null || :
+for mp in $(awk '$1 ~ /^\/dev\/ubi[0-9]+_/ {print $2}' /proc/mounts); do
+	case "$mp" in
+		/|/overlay) : ;;
+		*) umount "$mp" 2>/dev/null || : ;;
+	esac
 done
 
+# Bring up the UBI device explicitly.
 if [ ! -e /dev/ubi0 ]; then
 	if ! ubiattach -m "$DN" 2>/dev/null; then
 		echo "install-to-nand: $DDEV blank, ubiformat (data only)"
@@ -99,18 +117,28 @@ if [ ! -e /dev/ubi0 ]; then
 	fi
 fi
 
-# Drop all old volumes. If this fails, stop: installing on top of stale data
-# is exactly the mixed state we must avoid.
+# Drop all old volumes. UBI un-maps/erases their PEBs, so no stale file is
+# ever visible to the next boot.
 dropped=0
+forced=0
 for v in /dev/ubi0_*; do
 	[ -e "$v" ] || continue
 	vid=${v##*ubi0_}
-	ubirmvol /dev/ubi0 -n "$vid" || die "ubirmvol (vol $vid) failed; old data NOT cleared"
+	if ! ubirmvol /dev/ubi0 -n "$vid" 2>/dev/null; then
+		# Unexpected holder (e.g. an automount that raced us). Rather than
+		# fail and leave a mixed old/new state, detach + reformat data.
+		echo "install-to-nand: volume $vid busy -> force factory reset of $DDEV"
+		ubidetach -d 0 2>/dev/null || :
+		ubiformat -y "$DDEV" || \
+			die "ubiformat (forced) failed; is the NAND volume mounted as /? boot from USB/SD instead"
+		ubiattach -m "$DN" || die "ubiattach (forced) failed"
+		forced=1
+		break
+	fi
 	dropped=1
 done
-if [ "$dropped" = 1 ]; then
+[ "$dropped" = 1 ] && [ "$forced" = 0 ] && \
 	echo "install-to-nand: old data volume(s) dropped -> factory-clean"
-fi
 
 ubimkvol /dev/ubi0 -N rootfs_data -m || die "ubimkvol failed"
 sync
