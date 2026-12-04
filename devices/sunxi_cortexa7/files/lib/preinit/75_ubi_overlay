@@ -1,28 +1,87 @@
 #!/bin/sh
-# A31s NAND cold boot -- persistent writable layer on the UBI "data" volume.
+# A31s -- NAND cold boot: persistent writable layer on the UBI "data" volume.
+#         USB/SD Live boot: strict isolation, never adopt that volume.
 #
 # This file is sourced by /etc/preinit via /lib/preinit/*, and registers a
-# preinit_essential hook: it runs before procd starts any service.
+# preinit_essential hook. That hook runs BEFORE procd starts any service and
+# BEFORE 80_mount_root -> do_mount_root -> mount_root (preinit_main), which
+# is the step that picks the "rootfs_data" volume for the whole root.
 #
-# Why per-directory overlay instead of one whole-root overlay:
-#   The NAND firmware is an initramfs image, so / is the kernel rootfs
-#   (initial ramfs). pivot_root(2) is forbidden on rootfs (EINVAL):
-#   "The rootfs (initial ramfs) cannot be pivot_root()ed."  fstools'
-#   mount_root -> mount_overlay -> fopivot -> pivot_root would fail here,
-#   and 80_mount_root is not even registered when INITRAMFS=1 (that is why
-#   the NAND boot log shows no "mount_root:" lines at all).
-#   Stacking an overlay on each writable top-level directory needs no
-#   pivot_root, no switch_root and no change to /proc /sys /dev /tmp.
+# Two boot shapes, one script:
 #
-# USB/SD Live boots carry root=/dev/sda2 and already own a whole-root f2fs
-# overlay; they are left completely alone.
+# 1) NAND cold boot (no root= in cmdline; / is the kernel initramfs rootfs):
+#    pivot_root(2) is forbidden on rootfs (EINVAL), and 80_mount_root is not
+#    even registered when INITRAMFS=1. So we attach the UBI "data" volume,
+#    mount UBIFS on /overlay and stack an overlay on each writable top-level
+#    directory. No pivot_root, no switch_root, /proc /sys /dev /tmp untouched.
+#    This is what makes opkg packages, root password, plugin data, /www edits
+#    and uci config survive an ordinary reboot.
+#
+# 2) USB/SD Live boot (cmdline carries root=/dev/sda2):
+#    The kernel auto-attaches the NAND "data" MTD partition ("UBI: auto-
+#    attach mtd2"). fstools' mount_root then finds a ubifs volume named
+#    "rootfs_data" in /sys/class/ubi and switches the WHOLE root to it.
+#    Symptoms: the 1.x GiB card overlay is abandoned, the web UI shows the
+#    13.x GiB NAND volume, every change (packages, password, downloads) is
+#    written to NAND, old config (e.g. hostname) reads back after a fresh
+#    flash, and install-to-nand can never drop the volume because it is the
+#    ground the system stands on (ubirmvol -> -16 EBUSY).
+#
+#    Fix: in preinit_essential, BEFORE mount_root scans volumes, detach the
+#    auto-attached UBI device(s) belonging to the NAND "data" partition.
+#    /sys/class/ubi then has no volume, volume_find() falls through to the
+#    card's own f2fs rootfs_data, and the Live boot keeps its small 1.x GiB
+#    overlay. /proc/mtd keeps all three cmdline partitions, so MTD/block
+#    entries stay VISIBLE in the web UI and install-to-nand can still find
+#    kernel/data and attach them explicitly when the user invokes it.
+#    "Visible but not adopted": nothing is mounted as root, nothing is
+#    written to NAND during normal use. install-to-nand is the only
+#    user-initiated exception.
+#
+# Failure mode: any step that cannot complete is a no-op (return 0 / || :).
+# Nothing here ever unmounts / or /overlay, so a mistake cannot brick boot.
 
 ubi_persist_overlay() {
-	local mtd_n dir
+	local mtd_n dir u num m mp
 
-	# NAND cold boot only. Live USB/SD keeps its own overlay.
-	grep -q 'root=/dev/' /proc/cmdline && return 0
+	# ---------------------------------------------------------------
+	# USB/SD Live: isolate. Do NOT stack anything, do NOT adopt NAND.
+	# ---------------------------------------------------------------
+	if grep -q 'root=/dev/' /proc/cmdline; then
+		# Only act when the cmdline partition table really exposes "data".
+		mtd_n=$(awk '{gsub(/"/,"",$4); if ($4=="data") {gsub(/[^0-9]/,"",$1); print $1}}' /proc/mtd)
+		[ -n "$mtd_n" ] || return 0
 
+		for u in /sys/class/ubi/ubi[0-9]*; do
+			[ -e "$u" ] || continue
+			num=${u##*/ubi}
+
+			# Precise match when the kernel exposes mtd_num; if the
+			# attribute is absent, treat the single UBI device as ours.
+			m=$(cat "$u/mtd_num" 2>/dev/null)
+			[ -z "$m" ] || [ "$m" = "$mtd_n" ] || continue
+
+			# Automount may have placed a volume under /mnt. Drop those
+			# mounts only; never touch / or /overlay (card f2fs root).
+			for mp in $(awk '$1 ~ /^\/dev\/ubi[0-9]+_/ {print $2}' /proc/mounts); do
+				case "$mp" in
+					/|/overlay) : ;;
+					*) umount "$mp" 2>/dev/null || : ;;
+				esac
+			done
+
+			if /usr/sbin/ubidetach -d "$num" 2>/dev/null; then
+				echo "75_ubi_overlay: Live isolation - detached NAND UBI$num" > /dev/console
+			else
+				echo "75_ubi_overlay: WARN - could not detach UBI$num (Live may adopt NAND)" > /dev/console
+			fi
+		done
+		return 0
+	fi
+
+	# ---------------------------------------------------------------
+	# NAND cold boot: persistent per-directory overlay (unchanged logic)
+	# ---------------------------------------------------------------
 	# Idempotent: do not stack twice.
 	grep -q 'ubi0:rootfs_data' /proc/mounts && return 0
 
