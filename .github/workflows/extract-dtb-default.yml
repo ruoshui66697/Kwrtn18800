@@ -15,6 +15,21 @@
 #       任一条不符直接 exit 1。旧版只 grep nand 节点，
 #       拉到 nand-a31s 的旧 DTS 也会一路绿到底。
 #
+#  ★ 2026-12-04 修正（本版，覆盖同名文件即可）：
+#    上一版自检 2/3 读的是 /tmp/sina31s.pre.dts（cpp 产物），
+#    却拿【源码串】"gpios = <&pio 7 13 GPIO_ACTIVE_HIGH>" 去匹配 ——
+#    cpp 会把宏展开，v6.12 include/dt-bindings/gpio/gpio.h 写死
+#      #define GPIO_ACTIVE_HIGH 0
+#    所以 pre.dts 里实际是 "gpios = <&pio 7 13 0>"，永远匹配不上，
+#    于是误报 "LED 不是 PH13，疑似拉到旧分支的 DTS" 并 exit 1。
+#    同一份 CI 回显里 interrupts = <0x00 0x46 0x04>（GIC_SPI=0 /
+#    70=0x46 / IRQ_TYPE_LEVEL_HIGH=4）就是宏已被展开的铁证，
+#    dtb 本身其实已经正确生成、nand 节点也在（自检 1/3 通过）。
+#    修法：自检改读【checkout 出来的源 DTS】（预处理之前、宏未展开），
+#    并且先剥掉块注释/行注释再匹配 —— 源 DTS 注释里有 U-Boot 台账
+#    和 gpio-keys 恢复模板，都含相同字串，不剥会互相干扰。
+#    另把反编译结果存盘后打印 leds 节点，供人工一眼确认 PH13 编进去了。
+#
 #  ★ 使用前提：本文件必须提交到【默认分支】上，Actions 才会显示
 #    "Run workflow" 按钮（GitHub 的机制，本文件绕不过）。
 #    触发时 "Use workflow from" 选哪个分支都不影响结果 —— DTS
@@ -105,6 +120,27 @@ jobs:
         env:
           SAFE: ${{ steps.meta.outputs.safe }}
         run: |
+          # === 自检 2/3 + 3/3：先确认 checkout 到的是默认分支那版 DTS ===
+          # ★ 读【源 DTS】而不是 cpp 产物：cpp 会把 GPIO_ACTIVE_HIGH 展开成 0，
+          #   pre.dts 里是 "gpios = <&pio 7 13 0>"，源码串永远匹配不上。
+          # ★ 源 DTS 注释里有 U-Boot 台账 / gpio-keys 恢复模板等相同字串，
+          #   必须先剥注释再匹配，否则注释会干扰。
+          python3 - <<'PY'
+          import os, re, sys
+          p = os.path.join(os.environ['GITHUB_WORKSPACE'],
+                           'devices/sunxi_cortexa7/dts/sun6i-a31s-sina31s.dts')
+          src = open(p, encoding='utf-8').read()
+          s = re.sub(r'/\*.*?\*/', '', src, flags=re.S)
+          s = re.sub(r'//[^\n]*', '', s)
+          if 'gpios = <&pio 7 13 GPIO_ACTIVE_HIGH>' not in s:
+              print('::error::LED 不是 PH13，疑似拉到旧分支的 DTS'); sys.exit(1)
+          if 'gpios = <&pio 7 9 GPIO_ACTIVE_HIGH>' in s:
+              print('::error::检测到 PH09 旧 LED，疑似拉到 nand-a31s 的 DTS'); sys.exit(1)
+          if re.search(r'gpio-keys\s*\{', s):
+              print('::error::检测到 gpio-keys 节点，疑似拉到旧表'); sys.exit(1)
+          print('通过：源 DTS = LED PH13 / 无 PH09 / 无 gpio-keys 节点')
+          PY
+
           cp "$GITHUB_WORKSPACE/devices/sunxi_cortexa7/dts/sun6i-a31s-sina31s.dts" \
              /tmp/linux/arch/arm/boot/dts/allwinner/sun6i-a31s-sina31s.dts
           cd /tmp/linux/arch/arm/boot/dts/allwinner
@@ -118,23 +154,11 @@ jobs:
 
           echo "=== 自检 1/3：nand 节点必须真的编进去了 ==="
           /tmp/dtc -I dtb -O dts "$GITHUB_WORKSPACE/sun6i-a31s-sina31s-$SAFE.dtb" \
-              | grep -A8 'nand@1c03000'
+              > /tmp/out.dts
+          grep -A8 'nand@1c03000' /tmp/out.dts
 
-          echo "=== 自检 2/3 + 3/3：本表必须来自默认分支的 DTS ==="
-          # 用 python 兜底再剥一次注释，不依赖不同 cpp 版本是否保留注释。
-          python3 - <<'PY'
-          import re, sys
-          s = open('/tmp/sina31s.pre.dts', encoding='utf-8', errors='replace').read()
-          s = re.sub(r'/\*.*?\*/', '', s, flags=re.S)
-          s = re.sub(r'//[^\n]*', '', s)
-          if 'gpios = <&pio 7 13 GPIO_ACTIVE_HIGH>' not in s:
-              print('::error::LED 不是 PH13，疑似拉到旧分支的 DTS'); sys.exit(1)
-          if 'gpios = <&pio 7 9 GPIO_ACTIVE_HIGH>' in s:
-              print('::error::检测到 PH09 旧 LED，疑似拉到 nand-a31s 的 DTS'); sys.exit(1)
-          if re.search(r'gpio-keys\s*\{', s):
-              print('::error::检测到 gpio-keys 节点，疑似拉到旧表'); sys.exit(1)
-          print('通过：LED=PH13 / 无 PH09 / 无 gpio-keys 节点')
-          PY
+          echo "=== 信息：dtb 里 leds 节点的实际值（应含 0x07 0x0d = PH13） ==="
+          grep -A6 'leds {' /tmp/out.dts || true
 
           echo "=== 自检全过：本表来自默认分支的 DTS ==="
           ls -l "$GITHUB_WORKSPACE/sun6i-a31s-sina31s-$SAFE.dtb"
