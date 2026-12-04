@@ -142,8 +142,17 @@ PY
 # 它不调 mount_root、不 pivot_root（initramfs 的 rootfs 不许换根，
 # 且 INITRAMFS=1 时 80_mount_root 根本不注册 do_mount_root）；
 # 任何一步挂不上就 return 0 退回内存根，照常进 shell，不会变砖。
-# Live USB 支 cmdline 带 root=/dev/sda2，75 开头直接跳过，卡上那套
-# f2fs 整根 overlay 原样不动。
+# Live USB/SD 支 cmdline 带 root=/dev/sda2：内核会自动 attach NAND
+# data 卷（日志 "UBI: auto-attach mtd2"），fstools 的 mount_root 在
+# preinit_main 阶段发现名为 rootfs_data 的 ubifs 卷，会把整个根切到
+# 那个 13.x GiB 卷上 —— 卡上 1.x GiB overlay 被丢弃、装包/改密码/
+# 下载全写进 NAND、首次进系统读到旧 hostname、install-to-nand 删卷
+# 必报 -16 EBUSY（卷就是脚下踩的根）。
+# 本轮修复：75 在 preinit_essential（早于 80_mount_root）把自动 attach
+# 的 UBI 设备 detach 掉，/sys/class/ubi 无卷，volume_find 回退到卡上
+# f2fs，Live 恢复"只认自己盘、不碰 NAND"的隔离。/proc/mtd 三条仍
+# 可见、磁盘管理里看得见那个卷，但默认不挂载、不写入；只有用户敲
+# install-to-nand 才显式 attach data 卷并清空重建。
 #
 # 所以这里做三件事：
 #   1) 不再生成 98-ubi-overlay，并清掉上版构建树里可能残留的副本
@@ -161,6 +170,12 @@ rm -f files/etc/uci-defaults/98-ubi-overlay \
 # 保持注入目录权限一致。
 [ -f files/lib/preinit/75_ubi_overlay ] || {
   echo "!!! files/lib/preinit/75_ubi_overlay missing, abort" >&2
+  exit 1
+}
+# 防呆：本轮的核心是 75 的 Live 隔离分支。只覆盖脚本却漏掉 detach
+# 逻辑的话，编译出来的固件依旧会抢 NAND 当根，两小时白等。
+grep -q 'ubidetach' files/lib/preinit/75_ubi_overlay || {
+  echo "!!! 75_ubi_overlay has no Live detach branch, abort" >&2
   exit 1
 }
 for f in files/sbin/install-to-nand \
@@ -438,6 +453,8 @@ grep -A2 'IMAGES += kernel.bin rootfs.bin' "$IMG_MK" || true
 #     挂 data 卷到 /overlay，不替换 squashfs 根、不改 U-Boot 传参
 #   - 997 已撤（448/744 结案，不再需要 hex）；996 只补扫描路径 BBM
 #     反加扰，不碰 998 表项 / DTS / bootargs / 板测
-#   - 本轮新增 995（放行 UBI MLC 检查）+ 退役旧 init.d、改用
-#     preinit 75 逐目录 overlay；DTS/dtb 仍不动
+#   - 995（放行 UBI MLC 检查）+ 退役旧 init.d、preinit 75 逐目录
+#     overlay 已落地；本轮 75 补 Live 分支（detach NAND UBI 卷恢复
+#     SD/USB 隔离），install-to-nand 配套改成显式挂卷 + 清卷；
+#     DTS/dtb 仍不动，U-Boot / ENV / bootargs 一字不改
 # ---------------------------------------------------------------
