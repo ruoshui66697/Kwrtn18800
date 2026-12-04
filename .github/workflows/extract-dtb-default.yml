@@ -1,0 +1,147 @@
+# ============================================================
+#  Extract DTB only —— 默认分支专版（与 extract-dtb.yml 隔离）
+#
+#  主要改动（其余编译链路照搬旧的 extract-dtb.yml）：
+#    1) 独立文件名 / 独立 workflow name，Actions 里是两个互不干扰的条目。
+#       【不改】旧的 extract-dtb.yml，它仍 checkout nand-a31s，
+#       随时能出完成品旧表用于回退。
+#    2) checkout 不写死 ref，改拉仓库【默认分支】
+#       = github.event.repository.default_branch（即 HEAD 指向那条）。
+#       以后把默认分支换成别的，本文件不用改，出的表自动跟着变。
+#    3) 运行名 run-name、artifact 名、dtb 文件名都带默认分支名，
+#       和旧表 / 别的分支的 dtb 一眼区分开。
+#    4) 出表前打印实际检出的分支与 commit，避免"绿着拿错表"。
+#    5) 自检加两条：LED 必须是 PH13、gpio-keys 必须已让开；
+#       任一条不符直接 exit 1。旧版只 grep nand 节点，
+#       拉到 nand-a31s 的旧 DTS 也会一路绿到底。
+#
+#  ★ 使用前提：本文件必须提交到【默认分支】上，Actions 才会显示
+#    "Run workflow" 按钮（GitHub 的机制，本文件绕不过）。
+#    触发时 "Use workflow from" 选哪个分支都不影响结果 —— DTS
+#    一律从默认分支取。若以后换默认分支，记得把本文件一起带过去。
+#
+#  ★ 产物（以当前默认分支 wifi2 为例）：
+#      artifact : sina31s-dtb-wifi2
+#      dtb 文件 : sun6i-a31s-sina31s-wifi2.dtb
+#    刷 NAND 0x20000000 / 0x6000 时按这个文件名用，或自行改回
+#    sun6i-a31s-sina31s.dtb，内容不变。
+#
+#  ★ 本 workflow 只出单 dtb，不跑整包编译、不刷设备、不动 NAND。
+# ============================================================
+name: Extract DTB (Default Branch)
+
+on:
+  workflow_dispatch:
+
+run-name: "Extract DTB for ${{ github.event.repository.default_branch }}"
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    steps:
+      # 先解析默认分支并做非空校验，再交给 checkout 用。
+      # 拿不到就停，绝不静默退回触发分支（那会重新拉错表）。
+      - name: Resolve default branch
+        id: meta
+        env:
+          RAW_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          BRANCH="$RAW_BRANCH"
+          if [ -z "$BRANCH" ]; then
+            echo "::error::拿不到仓库默认分支，停止（避免静默拉到错的 DTS）"
+            exit 1
+          fi
+          # 分支名可能含 / 等字符，artifact 名 / 文件名里统一换成 -
+          SAFE=$(printf '%s' "$BRANCH" | sed 's/[^A-Za-z0-9._-]/-/g')
+          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+          echo "safe=$SAFE"     >> "$GITHUB_OUTPUT"
+          echo "本次出表的默认分支 = $BRANCH"
+          echo "产物后缀           = $SAFE"
+
+      - name: Checkout default branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.branch }}
+
+      - name: Show which source tree is being used
+        run: |
+          echo "=== 本次实际检出的源树 ==="
+          git -C "$GITHUB_WORKSPACE" rev-parse HEAD
+          git -C "$GITHUB_WORKSPACE" log -1 --oneline
+          echo "=== 待编 DTS 的 LED / 按键 / NAND 关键行 ==="
+          grep -nE 'gpios = <&pio 7 (9|13)|gpio-keys|nand@1c03000' \
+            "$GITHUB_WORKSPACE/devices/sunxi_cortexa7/dts/sun6i-a31s-sina31s.dts" \
+            | head -20 || true
+
+      # 不装任何系统包：runner 自带 gcc / flex / bison，Linux 源码自带 scripts/dtc。
+      # 按内核 scripts/dtc/Makefile 的官方编法：-DNO_YAML、不编 yamltree.c，零外部库。
+      - name: Prepare kernel dts / bindings / dtc source
+        run: |
+          command -v gcc  >/dev/null || { echo "runner 缺 gcc";   exit 1; }
+          command -v flex >/dev/null || { echo "runner 缺 flex";  exit 1; }
+          command -v bison >/dev/null || { echo "runner 缺 bison"; exit 1; }
+          git clone --depth 1 --branch v6.12 --filter=blob:none --sparse \
+            https://github.com/torvalds/linux.git /tmp/linux
+          cd /tmp/linux
+          git sparse-checkout set \
+            arch/arm/boot/dts/allwinner \
+            include/dt-bindings \
+            include/uapi/linux \
+            scripts/dtc
+
+      - name: Build dtc from kernel source
+        run: |
+          cd /tmp/linux/scripts/dtc
+          bison -d -o dtc-parser.tab.c dtc-parser.y
+          flex  -o dtc-lexer.tab.c  dtc-lexer.l
+          gcc -O2 -I. -Ilibfdt -w -DNO_YAML -o /tmp/dtc \
+            dtc.c flattree.c fstree.c data.c livetree.c srcpos.c \
+            treesource.c checks.c util.c \
+            dtc-parser.tab.c dtc-lexer.tab.c \
+            libfdt/*.c
+          /tmp/dtc --version
+
+      - name: Build the dtb from the modified DTS
+        env:
+          SAFE: ${{ steps.meta.outputs.safe }}
+        run: |
+          cp "$GITHUB_WORKSPACE/devices/sunxi_cortexa7/dts/sun6i-a31s-sina31s.dts" \
+             /tmp/linux/arch/arm/boot/dts/allwinner/sun6i-a31s-sina31s.dts
+          cd /tmp/linux/arch/arm/boot/dts/allwinner
+          # git clone 保留了 dt-bindings/input/linux-event-codes.h 的符号链接，
+          # cpp 用 -I /tmp/linux/include 即可直接展开，无需补头。
+          cpp -E -P -nostdinc -I . -I .. -I /tmp/linux/include \
+              -undef -D__DTS__ -x assembler-with-cpp \
+              sun6i-a31s-sina31s.dts -o /tmp/sina31s.pre.dts
+          /tmp/dtc -I dts -O dtb \
+              -o "$GITHUB_WORKSPACE/sun6i-a31s-sina31s-$SAFE.dtb" /tmp/sina31s.pre.dts
+
+          echo "=== 自检 1/3：nand 节点必须真的编进去了 ==="
+          /tmp/dtc -I dtb -O dts "$GITHUB_WORKSPACE/sun6i-a31s-sina31s-$SAFE.dtb" \
+              | grep -A8 'nand@1c03000'
+
+          echo "=== 自检 2/3 + 3/3：本表必须来自默认分支的 DTS ==="
+          # 用 python 兜底再剥一次注释，不依赖不同 cpp 版本是否保留注释。
+          python3 - <<'PY'
+          import re, sys
+          s = open('/tmp/sina31s.pre.dts', encoding='utf-8', errors='replace').read()
+          s = re.sub(r'/\*.*?\*/', '', s, flags=re.S)
+          s = re.sub(r'//[^\n]*', '', s)
+          if 'gpios = <&pio 7 13 GPIO_ACTIVE_HIGH>' not in s:
+              print('::error::LED 不是 PH13，疑似拉到旧分支的 DTS'); sys.exit(1)
+          if 'gpios = <&pio 7 9 GPIO_ACTIVE_HIGH>' in s:
+              print('::error::检测到 PH09 旧 LED，疑似拉到 nand-a31s 的 DTS'); sys.exit(1)
+          if re.search(r'gpio-keys\s*\{', s):
+              print('::error::检测到 gpio-keys 节点，疑似拉到旧表'); sys.exit(1)
+          print('通过：LED=PH13 / 无 PH09 / 无 gpio-keys 节点')
+          PY
+
+          echo "=== 自检全过：本表来自默认分支的 DTS ==="
+          ls -l "$GITHUB_WORKSPACE/sun6i-a31s-sina31s-$SAFE.dtb"
+
+      - name: Upload dtb only
+        uses: actions/upload-artifact@v4
+        with:
+          name: sina31s-dtb-${{ steps.meta.outputs.safe }}
+          path: sun6i-a31s-sina31s-${{ steps.meta.outputs.safe }}.dtb
+          if-no-files-found: error
