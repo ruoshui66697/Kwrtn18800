@@ -2,7 +2,7 @@
 # 97-storage-display —— LuCI「软件包」页磁盘空间改为显示实际在用的可写层
 #
 # 覆盖位置: devices/sunxi_cortexa7/files/etc/uci-defaults/97-storage-display
-# 权限    : 755（workflow 是 cp -rf，不带执行位会不跑，覆盖后请确认 chmod）
+# 权限    : 755（diy.sh 的 chmod 循环已补本文件；workflow cp -rf 不保留执行位）
 #
 # ------------------------------------------------------------------
 # 为什么改
@@ -11,39 +11,41 @@
 #   SD/USB Live（隔离修完后）: /overlay = 卡上 f2fs        ~1.3G
 #   NAND 冷启                : /overlay = ubifs 13.7G
 #
-# 上游 luci-app-opkg 的 opkg.js 从挂载点列表里取容量：
-#   L.toArray(data[0].filter(function(m) {
-#       return m.mount == '/' || m.mount == '/overlay' }))
-#     .sort(function(a, b) { return a.mount > b.mount })[0]
-#     || { size: 0, free: 0 };
-# 这个 comparator 把 '/' 排在前面，于是 NAND 冷启挑中 tmpfs 的 496M，
-# 显示和实际用的 13.7G 不符（Live 抢根那次 '/' 就是卷，才报 13G）。
+# 本版 LuCI 是 luci-app-package-manager，文件压成一行，实文：
+#   /www/luci-static/resources/view/package-manager.js
+#   ... .sort(function(a,b){return a.mount>b.mount})[0] || {size:0,free:0};
+# 旧版 luci-app-opkg 的 opkg.js 写法带空格：return a.mount > b.mount
+# 两种 comparator 都把 '/' 排在 '/overlay' 前面，于是 NAND 冷启挑中
+# tmpfs 的 496M，显示和实际用的 13.7G 不符。
 #
 # ------------------------------------------------------------------
 # 怎么改
 # ------------------------------------------------------------------
-# 只把上面那一行排序换成「/overlay 优先」。列表里没有 /overlay 时
-# comparator 返回 0、仍取 '/'，等于原行为，不会变差。
+# 只把排序改成「/overlay 优先」。列表里没有 /overlay 时 comparator
+# 返回 0、仍取 '/'，等于原行为，不会变差。
 # 两边都指向各自真实在用的盘：Live -> 1.3G，NAND 冷启 -> 13.7G。
 #
-# 不写死 LuCI 版本/主题路径：运行时 grep -rl 自定位，命中才改。
-# 只动软件包页那一类文件（opkg / package / software），不动概览页
+# 不写死 LuCI 版本/主题路径：全 /www 用 -E 正则自定位，有空格/无空格
+# 两种写法一起吃，命中才改。只动软件包页那一类文件，不动概览页
 # 「系统存储」那格（496M 按板上约定保留），不动挂载结构，
-# 不动 75_ubi_overlay / install-to-nand / diy.sh / U-Boot / ENV / dtb。
+# 不动 75_ubi_overlay / install-to-nand / U-Boot / ENV / dtb。
 #
-# 安全：幂等、改前备份、单行替换、失败只记日志不报错、原样可回滚。
+# 安全：幂等、改前备份 .orig-a31s、单行替换、失败只记日志不报错。
 # ------------------------------------------------------------------
 
 MARK=/etc/.a31s-storage-display.done
+LOG=/tmp/97-storage-display.log
 [ -f "$MARK" ] && exit 0
 
-NEEDLE='return a.mount > b.mount'
+# BusyBox grep/sed 都吃 -E；用 * 同时匹配「有空格 / 无空格」两种写法
+NEEDLE_RE='return a\.mount *> *b\.mount'
 REPL="return (a.mount == '/overlay') ? -1 : ((b.mount == '/overlay') ? 1 : 0) /* a31s-storage */"
 
-SEARCH="/www/luci-static/resources /usr/share/ucode/luci /usr/lib/lua/luci"
+SEARCH=/www
 n=0
 
-for f in $(grep -rl "$NEEDLE" $SEARCH 2>/dev/null); do
+# BusyBox grep 不支持 --include，用管道按后缀过滤（板上实测可用）
+for f in $(grep -rlE "$NEEDLE_RE" "$SEARCH" 2>/dev/null | grep -E '\.(js|uc|lua|htm)$'); do
 	case "$f" in
 		*.orig-a31s) continue ;;
 		*opkg*|*package*|*software*) ;;
@@ -53,30 +55,31 @@ for f in $(grep -rl "$NEEDLE" $SEARCH 2>/dev/null); do
 	grep -q 'a31s-storage' "$f" 2>/dev/null && continue
 
 	cp "$f" "$f.orig-a31s" 2>/dev/null || {
-		logger -t 97-storage-display "backup failed: $f"
+		echo "backup failed: $f" >> "$LOG"
 		continue
 	}
 
-	sed -i "s@$NEEDLE@$REPL@" "$f" 2>/dev/null
+	sed -i -E "s@$NEEDLE_RE@$REPL@" "$f" 2>/dev/null
 
 	if grep -q 'a31s-storage' "$f" 2>/dev/null; then
-		logger -t 97-storage-display "patched: $f (prefer /overlay)"
+		echo "patched: $f (prefer /overlay)" >> "$LOG"
 		n=$((n + 1))
 	else
 		mv "$f.orig-a31s" "$f" 2>/dev/null
-		logger -t 97-storage-display "no-op, restored: $f"
+		echo "no-op, restored: $f" >> "$LOG"
 	fi
 done
 
 if [ "$n" -gt 0 ]; then
 	: > "$MARK"
-	logger -t 97-storage-display "finished, $n file(s) patched"
-elif grep -rq 'a31s-storage' $SEARCH 2>/dev/null; then
+	echo "finished, $n file(s) patched" >> "$LOG"
+elif grep -rq 'a31s-storage' "$SEARCH" 2>/dev/null; then
 	# 上一轮已改过（MARK 丢失/清过配置），字面量自然找不到了，不是故障
 	: > "$MARK"
-	logger -t 97-storage-display "already patched, nothing to do"
+	echo "already patched, nothing to do" >> "$LOG"
 else
-	logger -t 97-storage-display "WARN: opkg.js literal not found, no change made"
+	echo "WARN: mount comparator not found, no change made" >> "$LOG"
 fi
 
+logger -t 97-storage-display "done ($n patched)" 2>/dev/null || true
 exit 0
