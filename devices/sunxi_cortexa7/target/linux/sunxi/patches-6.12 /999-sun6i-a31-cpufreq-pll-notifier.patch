@@ -1,0 +1,37 @@
+--- a/drivers/clk/sunxi-ng/ccu-sun6i-a31.c
++++ b/drivers/clk/sunxi-ng/ccu-sun6i-a31.c
+@@ -36,7 +36,7 @@
+ 				     0, 2,	/* M */
+ 				     BIT(31),	/* gate */
+ 				     BIT(28),	/* lock */
+-				     0);
++				     CLK_SET_RATE_UNGATE);
+ 
+ /*
+  * The Audio PLL is supposed to have 4 outputs: 3 fixed factors from
+@@ -1220,6 +1220,14 @@
+ 	.num_resets	= ARRAY_SIZE(sun6i_a31_ccu_resets),
+ };
+ 
++/* Gate then ungate PLL-CPU after any rate change, so it can re-lock */
++static struct ccu_pll_nb sun6i_a31_pll_cpu_nb = {
++	.common		= &pll_cpu_clk.common,
++	/* copy from pll_cpu_clk */
++	.enable		= BIT(31),
++	.lock		= BIT(28),
++};
++
+ static struct ccu_mux_nb sun6i_a31_cpu_nb = {
+ 	.common		= &cpu_clk.common,
+ 	.cm		= &cpu_clk.mux,
+@@ -1261,6 +1269,10 @@
+ 	if (ret)
+ 		return ret;
+ 
++	/* Gate then ungate PLL CPU after any rate changes */
++	ccu_pll_notifier_register(&sun6i_a31_pll_cpu_nb);
++
++	/* Reparent CPU during PLL CPU rate changes */
+ 	ccu_mux_notifier_register(pll_cpu_clk.common.hw.clk,
+ 				  &sun6i_a31_cpu_nb);
+ 
