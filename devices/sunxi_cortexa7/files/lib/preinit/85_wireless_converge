@@ -1,0 +1,133 @@
+#!/bin/sh
+# 85_wireless_converge -- A31s 开机收敛无线配置（只清垃圾，不碰用户配置）
+#
+# 位置: devices/sunxi_cortexa7/files/lib/preinit/85_wireless_converge   【新建】
+# 权限: 不需要执行位。preinit 脚本是被 /etc/preinit source 的，
+#       diy.sh 的 chmod 循环不用为它加一行（和 75 / 76 同理）。
+#
+# hook: preinit_main。文件名取 85 > 80_mount_root：
+#   - NAND 冷启: 75 已在 preinit_essential 把 /etc 叠成 overlay
+#   - SD/USB Live: 80 先把根切到卡上 f2fs，再轮到 85
+#   两种形态下 /etc/config/wireless 此刻都已是可写的真实持久层，
+#   且 netifd 还没起，收敛完本次启动直接生效，不用 wifi reload。
+#
+# ------------------------------------------------------------------
+# 三条硬要求（按板主原话，一条都不许违背）
+# ------------------------------------------------------------------
+# 1) 初次开机（镜像出厂 / 清配置后）：零 wifi-iface。不预置 STA、
+#    不预置 AP 模板，用户不用先删默认，自己扫描自己加。
+# 2) 重启：用户自己配好的 STA 以及任何改过的配置，原样保留。
+#    绝不整份重写、绝不重置。
+# 3) 灰条：每次开机清掉，但只清垃圾段，不碰用户配置。
+#
+# ------------------------------------------------------------------
+# 治什么 / 怎么治
+# ------------------------------------------------------------------
+# 灰条来源有两处：
+#   a) 攒出 radio0/1/2，path 分别写死 usb2 / usb4 / usb1。USB 总线号
+#      每次启动会飘，旧段不删、新段按当次号追加，LuCI 画成一片
+#      Generic unknown。SD 卡 Live 形态同样会攒。
+#   b) 出厂自带的 mode=ap 模板段，LuCI 画成灰的 Kwrt Master。
+#
+# 收敛动作（只在「已有用户配置」时做，逐项用 uci，不重写文件）：
+#   * wifi-device 只留第一条，其余删掉；保留那条 path 刷成当前真实值
+#   * 删掉所有 mode=ap 的 wifi-iface（模板，不是用户配置）
+#   * 所有 mode=sta 的 wifi-iface 一个字不动，只把 device 指到保留的 radio
+#
+# path 从 USB interface 的 sysfs 真实路径现取，不写死 usbN。
+# 不读 ieee80211/phy0 —— rtl8xxxu 是 kmodloader 在 preinit 之后才加载，
+# 这个阶段 phy 还不存在；但 USB 枚举早完成，0bda:0179 的 interface
+# 目录已经在了，够用。
+#
+# 没认到 0bda:0179 / uci 不在 / 文件不可写：一律一个字不动，
+# 不写坏配置、不报错、不拦启动。
+#
+# 不碰: DTS / U-Boot / ENV / diy.sh / 97-storage-display /
+#       75_ubi_overlay / 76_boot_defaults / install-to-nand
+# ------------------------------------------------------------------
+
+wireless_converge() {
+    local d v pid P UCI keep s i m CFG
+
+    CFG=/etc/config/wireless
+    [ -d /etc/config ] || return 0
+
+    UCI=$(command -v uci 2>/dev/null)
+    [ -n "$UCI" ] || UCI=/sbin/uci
+    [ -x "$UCI" ] || return 0
+
+    # ---- 取当前真实 USB path（避开 usbN 飘号）---------------------
+    P=""
+    for d in /sys/bus/usb/devices/*:1.*; do
+        [ -f "$d/../idVendor" ] || continue
+        v=$(cat "$d/../idVendor" 2>/dev/null)
+        pid=$(cat "$d/../idProduct" 2>/dev/null)
+        [ "$v" = "0bda" ] && [ "$pid" = "0179" ] || continue
+
+        P=$(readlink -f "$d" 2>/dev/null | sed 's|^/sys/devices/||')
+        [ -n "$P" ] && break
+    done
+    [ -n "$P" ] || return 0
+
+    # ---- 情况 A：初次开机 / 清配置后 —— 干净模板，零 iface -------
+    # 文件不存在，或存在但一条 wifi-iface 都没有（说明还没人配过网络）。
+    # 只在这里整份写一次；以后只要用户加过 iface，就再也不走这一支。
+    if [ ! -f "$CFG" ] || ! grep -q '^config wifi-iface' "$CFG"; then
+        cat > "$CFG" <<EOF || return 0
+# A31s 出厂默认：只声明一条 radio，零 wifi-iface。
+# 不预置 SSID / 密码 / mode / network，不生成 AP 灰条。
+# path 开机现取，避开 usbN 飘号导致的失效段。
+config wifi-device 'radio0'
+	option type 'mac80211'
+	option band '2g'
+	option channel '1'
+	option htmode 'HT20'
+	option country 'CN'
+	option path '$P'
+EOF
+        return 0
+    fi
+
+    # ---- 情况 B：用户已经配过网络 —— 只收敛，绝不重写 -------------
+
+    # B1) 删掉 mode=ap 的模板 iface（Kwrt Master 灰条）。
+    #     删掉后索引不变，下一轮 get 同一个 i 就是下一段。
+    #     mode 为空 = 默认 sta，保留。
+    i=0
+    while "$UCI" -q get "wireless.@wifi-iface[$i]" >/dev/null 2>&1; do
+        m=$("$UCI" -q get "wireless.@wifi-iface[$i].mode" 2>/dev/null)
+        if [ "$m" = "ap" ]; then
+            "$UCI" -q delete "wireless.@wifi-iface[$i]" 2>/dev/null || break
+        else
+            i=$((i + 1))
+        fi
+    done
+
+    # B2) wifi-device 只留第一条，其余删；保留那条 path 刷成真实值。
+    #     uci show 形如 wireless.radio0=wifi-device（匿名段则是
+    #     wireless.@wifi-device[0]=wifi-device，同样能直接 set）。
+    keep=""
+    for s in $("$UCI" -q show wireless 2>/dev/null | \
+              sed -n 's/^wireless\.\([^=]*\)=wifi-device$/\1/p'); do
+        if [ -z "$keep" ]; then
+            keep=$s
+        else
+            "$UCI" -q delete "wireless.$s" 2>/dev/null || :
+        fi
+    done
+    [ -n "$keep" ] || keep=radio0
+    "$UCI" -q set "wireless.$keep.path=$P" 2>/dev/null || :
+
+    # B3) 剩下的 iface（全是用户自己的 sta）内容不动，只把 device
+    #     统一指到保留的 radio，避免删掉旧 radio 后悬空。
+    i=0
+    while "$UCI" -q get "wireless.@wifi-iface[$i]" >/dev/null 2>&1; do
+        "$UCI" -q set "wireless.@wifi-iface[$i].device=$keep" 2>/dev/null || :
+        i=$((i + 1))
+    done
+
+    "$UCI" -q commit wireless 2>/dev/null || :
+    return 0
+}
+
+boot_hook_add preinit_main wireless_converge
