@@ -32,6 +32,92 @@
 #
 # 安全：幂等、改前备份 .orig-a31s、单行替换、失败只记日志不报错。
 # ------------------------------------------------------------------
+#
+# ==================================================================
+# 2026-12-05 追加：首次启动板级默认值（放在本文件开头，独立 MARK）
+#
+# 为什么要塞进 97 而不是新建 uci-defaults 文件：
+#   workflow 的 cp -rf 不保留执行位，新建脚本没有 +x 就根本不会被
+#   /etc/init.d/boot 执行（本文件头部注释已写明这个坑）。97 已由
+#   diy.sh 的 chmod 循环补过 755，所以覆盖它 = 零改动 diy.sh。
+#
+# A) LED 默认关闭：配合 76_boot_defaults 的「启动中 2 秒慢闪」，
+#    让 LED 服务读到 trigger=none/default=0 把灯灭掉 = 启动结束。
+#    只首次写一次，之后网页里改成什么都保留，不覆盖。
+# B) 无线默认：只声明一条 radio、零 wifi-iface（不预绑 SSID / 密码 /
+#    mode / network，也没有 Kwrt Master AP 灰条）。path 用首次开机时
+#    真实 phy 的 sysfs 路径，不写死 usbN，飘号也不失效。
+#    若用户已有 wifi-iface（保留配置重装），本段一个字都不动。
+#
+# 两段各自独立 MARK，放在 /etc 下随 overlay 持久化；清配置后自动重跑。
+# 不碰 DTS、不碰 diy.sh、不碰 U-Boot/ENV、不写 uci-defaults 新文件。
+# ==================================================================
+
+LMARK=/etc/.a31s-led-default.done
+WMARK=/etc/.a31s-wireless-default.done
+
+# ---- A) LED 默认关闭 ---------------------------------------------
+if [ ! -f "$LMARK" ]; then
+    # 只清 sysfs=blue:status 的旧段，别误删别的灯
+    n=0
+    while [ "$n" -lt 8 ]; do
+        [ "$(uci -q get system.@led[0].sysfs 2>/dev/null)" = "blue:status" ] || break
+        uci -q delete system.@led[0] 2>/dev/null || break
+        n=$((n + 1))
+    done
+
+    L=$(uci add system led 2>/dev/null)
+    if [ -n "$L" ]; then
+        uci set system."$L".name='status'       2>/dev/null
+        uci set system."$L".sysfs='blue:status' 2>/dev/null
+        uci set system."$L".trigger='none'      2>/dev/null
+        uci set system."$L".default='0'         2>/dev/null
+        uci commit system 2>/dev/null
+    fi
+    : > "$LMARK"
+fi
+
+# ---- B) 无线默认：一条 radio、零 iface ---------------------------
+if [ ! -f "$WMARK" ]; then
+    P=""
+    n=0
+    while [ "$n" -lt 8 ]; do
+        if [ -e /sys/class/ieee80211/phy0/device ]; then
+            P=$(readlink -f /sys/class/ieee80211/phy0/device 2>/dev/null | \
+                sed 's|^/sys/devices/||')
+            [ -n "$P" ] && break
+        fi
+        sleep 1
+        n=$((n + 1))
+    done
+
+    # phy 没等到就不写、不落 MARK，下次启动再试（一次性最多多 8 秒）
+    if [ -n "$P" ]; then
+        if [ -f /etc/config/wireless ] && \
+           grep -q 'config wifi-iface' /etc/config/wireless; then
+            # 用户已有网络配置，绝不覆盖
+            : > "$WMARK"
+        else
+            cat > /etc/config/wireless <<EOF
+# A31s 板级默认：只声明一条 radio，不预置任何 wifi-iface。
+# 不绑定 SSID / 密码 / mode / network；网页扫描加入时才生成 iface。
+# path 取自首次开机的真实 phy，避免写死 usbN 导致飘号后变灰条。
+config wifi-device 'radio0'
+    option type 'mac80211'
+    option band '2g'
+    option channel '1'
+    option htmode 'HT20'
+    option country 'CN'
+    option path '$P'
+EOF
+            : > "$WMARK"
+        fi
+    fi
+fi
+
+# ==================================================================
+# 以下为原有「软件包页磁盘显示」逻辑，逐字未动
+# ==================================================================
 
 MARK=/etc/.a31s-storage-display.done
 LOG=/tmp/97-storage-display.log
